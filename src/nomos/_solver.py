@@ -120,6 +120,10 @@ def gcv_ridge_from_suffstats(
     eigvals, V = torch.linalg.eigh(XtX_sym)
     s2 = torch.clamp(eigvals, min=0.0)
     VtXtY = V.T @ XtY.double()
+    r_max = max(int(math.ceil(float(n_eff))), 1)
+    if r_max < T:
+        s2[: T - r_max] = 0.0
+        VtXtY[: T - r_max] = 0.0
     pos = s2 > 1e-8
     UtY2 = torch.zeros_like(VtXtY)
     if pos.any():
@@ -341,6 +345,7 @@ def _lava_from_gram(
     N: int,
     ntf_idx: np.ndarray,
     tf_idx: Optional[np.ndarray] = None,
+    n_eff: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
     """
     Exact full-N non-TF soft Lava spectral whitening from materialized (G x G) Gram
@@ -354,8 +359,9 @@ def _lava_from_gram(
     G_u = 0.5 * (G_u + G_u.T)
     tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev) if tf_idx is not None else None
 
+    n_dof = N if n_eff is None else int(n_eff)
     Gn = len(ntf_idx)
-    if Gn < 3 or N < 3:
+    if Gn < 3 or n_dof < 3:
         G_tt = G_u[tf_t][:, tf_t].float() if tf_t is not None else G_u.float()
         G_tg = G_u[tf_t, :].float() if tf_t is not None else G_u.float()
         return G_tt, G_tg, torch.clamp(torch.diagonal(G_u), min=0.0).float(), None, None, None, None, 0
@@ -366,9 +372,9 @@ def _lava_from_gram(
     ev, V = torch.linalg.eigh(G_nn)
     ev = torch.clamp(ev.flip(0), min=0.0)
     V = V.flip(1)
-    m_s = min(N, Gn)
+    m_s = min(n_dof, Gn)
     trace_nn = float(torch.diagonal(G_nn).sum().item())
-    k_star, tau = gavish_donoho_rank_from_trace(ev[:m_s].detach().cpu().numpy(), N, Gn, trace_nn)
+    k_star, tau = gavish_donoho_rank_from_trace(ev[:m_s].detach().cpu().numpy(), n_dof, Gn, trace_nn)
     if k_star <= 0 or k_star >= m_s - 1:
         G_tt = G_u[tf_t][:, tf_t].float() if tf_t is not None else G_u.float()
         G_tg = G_u[tf_t, :].float() if tf_t is not None else G_u.float()
@@ -409,6 +415,7 @@ def _cate_rr_from_factors(
     ev_r: Optional[torch.Tensor],
     r_sd: Optional[torch.Tensor],
     k_c: int,
+    n_eff: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Exact Frisch-Waugh-Lovell (FWL) CATE-RR solver from unit-variance correlation blocks
@@ -421,11 +428,12 @@ def _cate_rr_from_factors(
     the exact Schur complement before fitting per-gene Schur leave-self-out GCV ridge.
     """
     dev = C_tt.device
+    n_dof = Nh if n_eff is None else int(n_eff)
     G_tt_u = 0.5 * (C_tt.double() + C_tt.double().T)
     C_tg_d = C_tg.double()
     diag_d = torch.clamp(diag_C.double(), min=0.0)
     if k_c <= 0 or V_r is None or ev_r is None or r_sd is None:
-        W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(Nh), tf_indices=tf_idx)
+        W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(n_dof), tf_indices=tf_idx)
         return W_out
 
     ntf_t = torch.tensor(ntf_idx, dtype=torch.long, device=dev)
@@ -435,10 +443,10 @@ def _cate_rr_from_factors(
     s_max = float(s2.max().item()) if s2.numel() > 0 else 0.0
     pos_t = s2 > (1e-8 * max(s_max, 1e-8))
     if not pos_t.any():
-        W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(Nh), tf_indices=tf_idx)
+        W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(n_dof), tf_indices=tf_idx)
         return W_out
 
-    # Single gene-independent pooled-GCV ridge penalty alpha_0 (smoothly -> 0 when Nh >> T)
+    # Single gene-independent pooled-GCV ridge penalty alpha_0 (smoothly -> 0 when n_dof >> T)
     s_med = float(torch.median(s2[pos_t]).item())
     VtC = V_t.T @ C_tn
     UtY2_sum = torch.where(pos_t, (VtC ** 2).sum(dim=1) / torch.clamp(s2, min=1e-8), torch.zeros_like(s2))
@@ -450,15 +458,15 @@ def _cate_rr_from_factors(
         a = float(a_t.item())
         rss_a = float((perp_sum + (((a / (s2 + a)) ** 2) * UtY2_sum).sum()).item())
         df_a = float((s2 / (s2 + a)).sum().item())
-        gap_a = max(1.0 - df_a / max(float(Nh), 2.0), 1e-3)
+        gap_a = max(1.0 - df_a / max(float(n_dof), 2.0), 1e-3)
         gv = rss_a / (gap_a * gap_a)
         if gv < best_gcv:
             best_gcv = gv
             alpha0 = a
-    # Include exact OLS (alpha0 = 0) when well-conditioned and Nh > rank(C_tt)
+    # Include exact OLS (alpha0 = 0) when well-conditioned and n_dof > rank(C_tt)
     rank_tf = int(pos_t.sum().item())
-    if Nh > rank_tf + 2:
-        gap_0 = max(1.0 - float(rank_tf) / max(float(Nh), 2.0), 1e-3)
+    if n_dof > rank_tf + 2:
+        gap_0 = max(1.0 - float(rank_tf) / max(float(n_dof), 2.0), 1e-3)
         gv_0 = float(perp_sum.item()) / (gap_0 * gap_0)
         if gv_0 <= best_gcv:
             alpha0 = 0.0
@@ -496,9 +504,9 @@ def _cate_rr_from_factors(
         C_tt_clean = 0.5 * (C_tt_clean + C_tt_clean.T)
         C_tg_clean = C_tg_d - A_phi.T @ A_y
         diag_clean = torch.clamp(diag_d - (A_y ** 2).sum(dim=0), min=0.0)
-        W_out, _, _ = gcv_ridge_from_suffstats(C_tt_clean.float(), C_tg_clean.float(), diag_clean.float(), float(Nh), tf_indices=tf_idx)
+        W_out, _, _ = gcv_ridge_from_suffstats(C_tt_clean.float(), C_tg_clean.float(), diag_clean.float(), float(n_dof), tf_indices=tf_idx)
         return W_out
-    W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(Nh), tf_indices=tf_idx)
+    W_out, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), C_tg_d.float(), diag_d.float(), float(n_dof), tf_indices=tf_idx)
     return W_out
 
 def _cate_rr_from_gram(
@@ -506,11 +514,13 @@ def _cate_rr_from_gram(
     Nh: int,
     tf_idx: np.ndarray,
     ntf_idx: np.ndarray,
+    n_eff: Optional[int] = None,
 ) -> torch.Tensor:
     """Exact full-N/2 CATE-RR from materialized (G x G) split-half Gram (small/medium G <= 2,048)."""
     dev = G_half.device
     T = len(tf_idx)
     Gn = len(ntf_idx)
+    nh_dof = Nh if n_eff is None else int(n_eff)
     tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev)
     sd_all = torch.sqrt(torch.clamp(torch.diagonal(G_half).double() / float(max(Nh, 1)), min=0.0))
     inv_all = torch.where(sd_all > 1e-6, 1.0 / torch.clamp(sd_all, min=1e-6), torch.zeros_like(sd_all))
@@ -519,8 +529,8 @@ def _cate_rr_from_gram(
     C_tt = 0.5 * (C_h[tf_t][:, tf_t] + C_h[tf_t][:, tf_t].T)
     C_tg = C_h[tf_t, :]
     diag_C = torch.clamp(torch.diagonal(C_h), min=0.0)
-    if Gn < 3 or Nh <= T + 2:
-        return _cate_rr_from_factors(C_tt, C_tg, diag_C, Nh, tf_idx, ntf_idx, None, None, None, 0)
+    if Gn < 3 or nh_dof <= T + 2:
+        return _cate_rr_from_factors(C_tt, C_tg, diag_C, Nh, tf_idx, ntf_idx, None, None, None, 0, n_eff=nh_dof)
 
     ntf_t = torch.tensor(ntf_idx, dtype=torch.long, device=dev)
     G_nn = 0.5 * (C_h[ntf_t][:, ntf_t] + C_h[ntf_t][:, ntf_t].T)
@@ -537,13 +547,13 @@ def _cate_rr_from_gram(
     ev_r, V_r = torch.linalg.eigh(R_iso)
     ev_r = torch.clamp(ev_r.flip(0), min=0.0)
     V_r = V_r.flip(1)
-    n_eff = max(Nh - rank_tf, 1)
-    m_r = min(n_eff, Gn)
+    n_eff_r = max(nh_dof - rank_tf, 1)
+    m_r = min(n_eff_r, Gn)
     trace_iso = float((r_sd > 1e-6).sum().item()) * float(Nh)
-    k_c, _ = gavish_donoho_rank_from_trace(ev_r[:m_r].detach().cpu().numpy(), n_eff, Gn, trace_iso)
+    k_c, _ = gavish_donoho_rank_from_trace(ev_r[:m_r].detach().cpu().numpy(), n_eff_r, Gn, trace_iso)
     if k_c <= 0 or k_c >= m_r - 1:
         k_c = 0
-    return _cate_rr_from_factors(C_tt, C_tg, diag_C, Nh, tf_idx, ntf_idx, V_r, ev_r, r_sd, k_c)
+    return _cate_rr_from_factors(C_tt, C_tg, diag_C, Nh, tf_idx, ntf_idx, V_r, ev_r, r_sd, k_c, n_eff=nh_dof)
 
 
 def _smooth_contractive_W(
@@ -1528,21 +1538,21 @@ def fit_nomos_core(
         XtY_pr += pin64.T @ pout64
         Y2_pout += (pout64 ** 2).sum(dim=0)
         conv_xy += (pin64 * pout64[:, tf_t]).sum(dim=0)
+        Zb_d_b = None
         if n_batches > 0:
             bid_t = torch.tensor(batch_ids[s0:s1], dtype=torch.long, device=dev)
             Zb_d_b = Zb.double()
             sum_batch.index_add_(0, bid_t, Zb_d_b)
             if sum_batch_sq is not None:
                 sum_batch_sq.index_add_(0, bid_t, Zb_d_b ** 2)
-            del Zb_d_b
             if sum_hb is not None:
                 m1_hb = torch.tensor(is_h1_all[s0:s1], dtype=torch.bool, device=dev)
                 if m1_hb.any():
-                    sum_hb[0].index_add_(0, bid_t[m1_hb], Zb[m1_hb].double())
+                    sum_hb[0].index_add_(0, bid_t[m1_hb], Zb_d_b[m1_hb])
                     cnt_hb[0].index_add_(0, bid_t[m1_hb], torch.ones(int(m1_hb.sum().item()), dtype=torch.float64, device=dev))
                 m2_hb = ~m1_hb
                 if m2_hb.any():
-                    sum_hb[1].index_add_(0, bid_t[m2_hb], Zb[m2_hb].double())
+                    sum_hb[1].index_add_(0, bid_t[m2_hb], Zb_d_b[m2_hb])
                     cnt_hb[1].index_add_(0, bid_t[m2_hb], torch.ones(int(m2_hb.sum().item()), dtype=torch.float64, device=dev))
                 del m1_hb, m2_hb
             sum_batch_pin.index_add_(0, bid_t, pin64)
@@ -1554,35 +1564,36 @@ def fit_nomos_core(
         if loc_c:
             cloud_rows.append(Zb[loc_c].detach().cpu().numpy())
 
+        Z_g = Zb_d_b if Zb_d_b is not None else Zb
         if not use_matrix_free:
             if is_h1_all is not None:
                 m1 = torch.tensor(is_h1_all[s0:s1], dtype=torch.bool, device=dev)
                 if m1.any():
-                    Z1 = Zb[m1]
+                    Z1 = Z_g[m1]
                     sum_h1 += Z1.double().sum(dim=0)
                     G_h1_raw += (Z1.T @ Z1).double()
                     n_h1 += int(m1.sum().item())
                     del Z1
                 m2 = ~m1
                 if m2.any():
-                    Z2 = Zb[m2]
+                    Z2 = Z_g[m2]
                     sum_h2 += Z2.double().sum(dim=0)
                     G_h2_raw += (Z2.T @ Z2).double()
                     n_h2 += int(m2.sum().item())
                     del Z2
                 del m1, m2
             else:
-                sum_Z += Zb.double().sum(dim=0)
-                G_raw += (Zb.T @ Zb).double()
+                sum_Z += Z_g.double().sum(dim=0)
+                G_raw += (Z_g.T @ Z_g).double()
         else:
-            Ztf_b = Zb[:, tf_t]
+            Ztf_b = Z_g[:, tf_t]
             G_tt_raw += (Ztf_b.T @ Ztf_b).double()
-            G_tg_raw += (Ztf_b.T @ Zb).double()
-            diag_raw += (Zb.double() ** 2).sum(dim=0)
+            G_tg_raw += (Ztf_b.T @ Z_g).double()
+            diag_raw += (Z_g.double() ** 2).sum(dim=0)
             if is_h1_all is not None:
                 m1 = torch.tensor(is_h1_all[s0:s1], dtype=torch.bool, device=dev)
                 if m1.any():
-                    Z1 = Zb[m1]
+                    Z1 = Z_g[m1]
                     Z1_tf = Z1[:, tf_t]
                     sum_h1 += Z1.double().sum(dim=0)
                     G_tt_h1 += (Z1_tf.T @ Z1_tf).double()
@@ -1592,12 +1603,13 @@ def fit_nomos_core(
                     del Z1, Z1_tf
                 m2 = ~m1
                 if m2.any():
-                    sum_h2 += Zb[m2].double().sum(dim=0)
+                    sum_h2 += Z_g[m2].double().sum(dim=0)
                     n_h2 += int(m2.sum().item())
                 del m1, m2
             else:
-                sum_Z += Zb.double().sum(dim=0)
+                sum_Z += Z_g.double().sum(dim=0)
             del Ztf_b
+        del Zb_d_b, Z_g
         del Zb
 
     if is_h1_all is not None:
@@ -1666,6 +1678,7 @@ def fit_nomos_core(
     P_tf_w: Optional[torch.Tensor] = None
     P_ntf_w: Optional[torch.Tensor] = None
     k_w = 0
+    n_eff_global = max(N - n_batches, 1)
 
     if not use_matrix_free:
         if is_h1_all is not None:
@@ -1681,9 +1694,8 @@ def fit_nomos_core(
         if is_h1_all is None:
             del G_raw
 
-        n_eff_global = max(N - n_batches, 1)
         G_gls_tt, G_gls_tg, diag_gls, V_k, S_k, shrink_lava, UtZ_scaled, K_star = _lava_from_gram(
-            G_full, n_eff_global, non_tf_idx, tf_idx=tf_idx
+            G_full, N, non_tf_idx, tf_idx=tf_idx, n_eff=n_eff_global
         )
         sd_all_g = torch.sqrt(torch.clamp(torch.diagonal(G_full).double() / float(N), min=0.0))
         inv_all_f = torch.where(sd_all_g > 1e-6, 1.0 / torch.clamp(sd_all_g, min=1e-6), torch.zeros_like(sd_all_g)).float()
@@ -1702,7 +1714,7 @@ def fit_nomos_core(
             V_man[act_idx_t] = V_m[:, :d_man].float()
             del G_act, ev_m, V_m
         # Full-N TF-orthogonal Schur residual spikes W_hat for W_pert FWL deconfounding
-        if Gn >= 3 and N > T + 2:
+        if Gn >= 3 and n_eff_global > T + 2:
             inv_all_d = torch.where(sd_all_g > 1e-6, 1.0 / torch.clamp(sd_all_g, min=1e-6), torch.zeros_like(sd_all_g))
             C_fu = 0.5 * ((G_full * (inv_all_d[:, None] * inv_all_d[None, :])) + (G_full * (inv_all_d[:, None] * inv_all_d[None, :])).T)
             C_ftt = 0.5 * (C_fu[tf_t][:, tf_t] + C_fu[tf_t][:, tf_t].T)
@@ -1720,7 +1732,7 @@ def fit_nomos_core(
             ev_fw, V_fw = torch.linalg.eigh(Riso_f)
             ev_fw = torch.clamp(ev_fw.flip(0), min=0.0)
             V_fw = V_fw.flip(1)
-            ne_f = max(N - rk_ft, 1)
+            ne_f = max(n_eff_global - rk_ft, 1)
             mr_f = min(ne_f, Gn)
             tr_iso_f = float((rsd_f > 1e-6).sum().item()) * float(N)
             kw_raw, _ = gavish_donoho_rank_from_trace(ev_fw[:mr_f].detach().cpu().numpy(), ne_f, Gn, tr_iso_f)
@@ -1738,15 +1750,17 @@ def fit_nomos_core(
             warnings.warn("Split-half Mirror e-BH requires at least 4 cells per half (and >= 2 groups if split_key is set); returning qvalues=None.", UserWarning, stacklevel=2)
         if is_h1_all is not None and n_h1 >= 4 and n_h2 >= 4:
             if n_batches > 0:
+                nh1_dof = max(n_h1 - int((cnt_hb[0] > 0).sum().item()), 1)
                 G_h1 = G_h1_raw - mu_hb_d[0].T @ (cnt_hb[0, :, None] * mu_hb_d[0])
                 G_h1 = 0.5 * (G_h1 + G_h1.T)
                 del G_h1_raw
-                W1 = _cate_rr_from_gram(G_h1, n_h1, tf_idx, non_tf_idx)
+                W1 = _cate_rr_from_gram(G_h1, n_h1, tf_idx, non_tf_idx, n_eff=nh1_dof)
                 del G_h1
+                nh2_dof = max(n_h2 - int((cnt_hb[1] > 0).sum().item()), 1)
                 G_h2 = G_h2_raw - mu_hb_d[1].T @ (cnt_hb[1, :, None] * mu_hb_d[1])
                 G_h2 = 0.5 * (G_h2 + G_h2.T)
                 del G_h2_raw
-                W2 = _cate_rr_from_gram(G_h2, n_h2, tf_idx, non_tf_idx)
+                W2 = _cate_rr_from_gram(G_h2, n_h2, tf_idx, non_tf_idx, n_eff=nh2_dof)
                 del G_h2
             else:
                 mu1 = sum_h1 / float(n_h1)
@@ -1791,7 +1805,7 @@ def fit_nomos_core(
         diag_u = torch.clamp(diag_c * (inv_all ** 2), min=0.0)
 
         # Prepare full-N Schur residual stats for W_pert W_hat FWL projection
-        can_full_w = (Gn >= 3 and N > T + 2)
+        can_full_w = (Gn >= 3 and n_eff_global > T + 2)
         full_w_info = None
         if can_full_w:
             C_ftn = G_u_tg[:, ntf_t]
@@ -1823,11 +1837,13 @@ def fit_nomos_core(
                 if n_batches > 0:
                     mhb = mu_hb_d[hi_idx]
                     chb = cnt_hb[hi_idx]
+                    nh_dof = max(nh - int((chb > 0).sum().item()), 1)
                     gtt = gtt_r - mhb[:, tf_t].T @ (chb[:, None] * mhb[:, tf_t])
                     gtt = 0.5 * (gtt + gtt.T)
                     gtg = gtg_r - mhb[:, tf_t].T @ (chb[:, None] * mhb)
                     dgc = torch.clamp(dg_r - (chb[:, None] * (mhb ** 2)).sum(dim=0), min=0.0)
                 else:
+                    nh_dof = nh
                     gtt = 0.5 * ((gtt_r - float(nh) * torch.outer(mu_h[tf_t], mu_h[tf_t])) + (gtt_r - float(nh) * torch.outer(mu_h[tf_t], mu_h[tf_t])).T)
                     gtg = gtg_r - float(nh) * torch.outer(mu_h[tf_t], mu_h)
                     dgc = torch.clamp(dg_r - float(nh) * (mu_h ** 2), min=0.0)
@@ -1847,9 +1863,9 @@ def fit_nomos_core(
                 r_sd = torch.sqrt(torch.clamp(diag_R / float(nh), min=0.0))
                 inv_r = torch.where(r_sd > 1e-6, 1.0 / torch.clamp(r_sd, min=1e-6), torch.zeros_like(r_sd))
                 h_info.append({
-                    "nh": nh, "mu": mu_h.float(), "inv_h": inv_h.float(), "ctt": ctt.float(), "ctg": ctg.float(),
+                    "nh": nh, "nh_dof": nh_dof, "mu": mu_h.float(), "inv_h": inv_h.float(), "ctt": ctt.float(), "ctg": ctg.float(),
                     "dc": dc.float(), "ctn": ctn.float(), "B_ols": B_ols.float(), "rank_tf": rank_tf, "r_sd": r_sd, "inv_r": inv_r,
-                    "can_cate": (Gn >= 3 and nh > T + 2),
+                    "can_cate": (Gn >= 3 and nh_dof > T + 2),
                 })
 
         if do_fdr_mf:
@@ -1859,7 +1875,8 @@ def fit_nomos_core(
         # spectral rank reaches >= 85% of r_cur (zero silent rank truncation!). Uses 3 power iterations
         # so borderline spikes near the MP bulk edge match exact full eigh tightly.
         r_max = min(Gn, 512)
-        r_cur = min(Gn, 128) if (Gn >= 3 and N >= 3) else 0
+        can_lava = (Gn >= 3 and n_eff_global >= 3)
+        r_cur = min(Gn, 128) if (can_lava or can_full_w or any(hi["can_cate"] for hi in h_info)) else 0
         r_man = min(Ga_m, 48) if Ga_m >= 2 else 0
         trace_nn = float(diag_u[ntf_t].sum().item())
         trace_act = float(diag_c[act_idx_t].sum().item())
@@ -1875,7 +1892,7 @@ def fit_nomos_core(
         need_man = (r_man > 0)
         while True:
             gen = torch.Generator(device=dev).manual_seed(seed + 101)
-            Om_lava = torch.randn((Gn, r_cur), dtype=torch.float64, device=dev, generator=gen) if r_cur > 0 else None
+            Om_lava = torch.randn((Gn, r_cur), dtype=torch.float64, device=dev, generator=gen) if (r_cur > 0 and can_lava) else None
             Om_fw = torch.randn((Gn, r_cur), dtype=torch.float64, device=dev, generator=gen) if (r_cur > 0 and full_w_info is not None) else None
             Om_man = torch.randn((Ga_m, r_man), dtype=torch.float64, device=dev, generator=gen) if need_man else None
             Om_c = [
@@ -2028,7 +2045,8 @@ def fit_nomos_core(
                 ev_l, U_l = torch.linalg.eigh(B_lava)
                 ev_l = torch.clamp(ev_l.flip(0), min=0.0)
                 U_l = U_l.flip(1)
-                k_lava_raw, tau_lava = gavish_donoho_rank_from_trace(ev_l.detach().cpu().numpy(), max(N - n_batches, 1), Gn, trace_nn)
+                m_s_l = min(n_eff_global, Gn)
+                k_lava_raw, tau_lava = gavish_donoho_rank_from_trace(ev_l[: min(int(ev_l.numel()), m_s_l)].detach().cpu().numpy(), n_eff_global, Gn, trace_nn)
                 max_k_seen = max(max_k_seen, k_lava_raw)
 
             ev_fw = U_fw = None
@@ -2040,9 +2058,10 @@ def fit_nomos_core(
                 ev_fw, U_fw = torch.linalg.eigh(Br_f)
                 ev_fw = torch.clamp(ev_fw.flip(0), min=0.0)
                 U_fw = U_fw.flip(1)
-                ne_f = max(N - full_w_info["rank_tf"], 1)
+                ne_f = max(n_eff_global - full_w_info["rank_tf"], 1)
+                mr_f = min(ne_f, Gn)
                 tr_iso_f = float((full_w_info["r_sd"] > 1e-6).sum().item()) * float(N)
-                kw_raw, _ = gavish_donoho_rank_from_trace(ev_fw.detach().cpu().numpy(), ne_f, Gn, tr_iso_f)
+                kw_raw, _ = gavish_donoho_rank_from_trace(ev_fw[: min(int(ev_fw.numel()), mr_f)].detach().cpu().numpy(), ne_f, Gn, tr_iso_f)
                 max_k_seen = max(max_k_seen, kw_raw)
 
             cate_eigs = []
@@ -2055,13 +2074,14 @@ def fit_nomos_core(
                         ev_r, U_r = torch.linalg.eigh(B_r)
                         ev_r = torch.clamp(ev_r.flip(0), min=0.0)
                         U_r = U_r.flip(1)
-                        n_eff_h = max(hi["nh"] - hi["rank_tf"], 1)
+                        n_eff_h = max(hi["nh_dof"] - hi["rank_tf"], 1)
+                        m_r = min(n_eff_h, Gn)
                         trace_iso = float((hi["r_sd"] > 1e-6).sum().item()) * float(hi["nh"])
-                        k_c, _ = gavish_donoho_rank_from_trace(ev_r.detach().cpu().numpy(), n_eff_h, Gn, trace_iso)
+                        k_c, _ = gavish_donoho_rank_from_trace(ev_r[: min(int(ev_r.numel()), m_r)].detach().cpu().numpy(), n_eff_h, Gn, trace_iso)
                         max_k_seen = max(max_k_seen, k_c)
                         cate_eigs.append((ev_r, U_r, k_c, n_eff_h))
                     else:
-                        cate_eigs.append((None, None, 0, max(hi["nh"] - hi["rank_tf"], 1)))
+                        cate_eigs.append((None, None, 0, max(hi["nh_dof"] - hi["rank_tf"], 1)))
 
             sat_thresh = int(0.85 * r_cur)
             if r_cur > 0 and max_k_seen >= sat_thresh and r_cur < r_max:
@@ -2078,7 +2098,7 @@ def fit_nomos_core(
 
             # Finalize Lava from converged sketch
             if B_lava is not None:
-                m_s = min(N, Gn)
+                m_s = min(n_eff_global, Gn)
                 if 0 < k_lava_raw < m_s - 1:
                     K_star = min(k_lava_raw, r_cur)
                     Uk = U_l[:, :K_star]
@@ -2103,7 +2123,7 @@ def fit_nomos_core(
                 del B_lava, OtG_lava
 
             if B_fw is not None and ev_fw is not None:
-                ne_f = max(N - full_w_info["rank_tf"], 1)
+                ne_f = max(n_eff_global - full_w_info["rank_tf"], 1)
                 if 0 < kw_raw < min(ne_f, Gn) - 1:
                     k_w = int(min(kw_raw, r_cur))
                     V_fw = Om_fw @ U_fw[:, :k_w]
@@ -2120,9 +2140,9 @@ def fit_nomos_core(
                     if ev_r is not None:
                         k_c = min(k_c_raw, r_cur) if (0 < k_c_raw < min(n_eff_h, Gn) - 1) else 0
                         V_r = (Om_c[hi_i] @ U_r[:, :k_c]) if k_c > 0 else None
-                        Wh = _cate_rr_from_factors(hi["ctt"], hi["ctg"], hi["dc"], hi["nh"], tf_idx, non_tf_idx, V_r, ev_r, hi["r_sd"], k_c)
+                        Wh = _cate_rr_from_factors(hi["ctt"], hi["ctg"], hi["dc"], hi["nh"], tf_idx, non_tf_idx, V_r, ev_r, hi["r_sd"], k_c, n_eff=hi["nh_dof"])
                     else:
-                        Wh = _cate_rr_from_factors(hi["ctt"], hi["ctg"], hi["dc"], hi["nh"], tf_idx, non_tf_idx, None, None, None, 0)
+                        Wh = _cate_rr_from_factors(hi["ctt"], hi["ctg"], hi["dc"], hi["nh"], tf_idx, non_tf_idx, None, None, None, 0, n_eff=hi["nh_dof"])
                     W_halves.append(_mask_inactive_weights(Wh.detach().cpu().numpy(), active_mask, tf_idx, prior_mask=prior_mask))
                     del Wh
                 W1_mf, W2_mf = W_halves[0], W_halves[1]
@@ -2141,7 +2161,6 @@ def fit_nomos_core(
     XtX_g = (G_gls_tt64 * (inv_sd_gls[:, None] * inv_sd_gls[None, :])).float()
     XtY_g = (G_gls_tg.double() * inv_sd_gls[:, None]).float()
     Y2_g = diag_gls.float()
-    n_eff_global = max(N - n_batches, 1)
     W_glob, r2_glob, pi_glob = sbl_ard_from_suffstats(XtX_g, XtY_g, Y2_g, float(n_eff_global), tf_idx, prior_mask=prior_mask)
     del G_gls_tt, G_gls_tg, G_gls_tt64, XtX_g, XtY_g
 

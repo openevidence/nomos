@@ -1684,3 +1684,266 @@ def test_small_group_cv_fallback_row_invariance():
         np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
         assert r0.diagnostics["lam_cyc"] == pytest.approx(rp.diagnostics["lam_cyc"], abs=1e-5)
         assert r0.diagnostics["gamma_epi"] == pytest.approx(rp.diagnostics["gamma_epi"], abs=1e-5)
+
+
+
+def test_batch_key_lava_scale_and_state_parity_across_2048_2049():
+    """Dense (G=2048) and matrix-free (G=2049) batch_key fits share exact standardization and Lava DOF."""
+    from nomos._solver import _lava_from_gram, fit_nomos_core
+
+    rng = np.random.default_rng(42)
+    N, D, T = 200, 50, 8
+    u = rng.standard_normal((N, 2)).astype(np.float32)
+    v = rng.standard_normal((2, 2048)).astype(np.float32) * 0.6
+    X_small = rng.standard_normal((N, 2048)).astype(np.float32) + u @ v
+    # Plant 32 strong TF -> non-TF edges so Mirror e-BH selection reaches q <= 0.05
+    n_planted = 32
+    for k in range(n_planted):
+        X_small[:, T + k] += 2.2 * X_small[:, k % T]
+    X_big = np.concatenate([X_small, np.zeros((N, 1), dtype=np.float32)], axis=1)
+    batches = np.arange(N) % D
+    rng.shuffle(batches)
+    groups = (np.arange(N) % 3).astype(str)
+    tf_idx = np.arange(T, dtype=np.int64)
+
+    r1 = fit_nomos_core(X_small, tf_idx, batch_labels=batches, group_labels=groups, compute_fdr=True, device="cpu", seed=42)
+    r2 = fit_nomos_core(X_big, tf_idx, batch_labels=batches, group_labels=groups, compute_fdr=True, device="cpu", seed=42)
+
+    assert r1["K_conf"] == 2 and r2["K_conf"] == 2
+    np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["fdr"]["mirror"], r2["fdr"]["mirror"][:, :2048], atol=1e-4)
+    sel1 = r1["fdr"]["selected"]
+    sel2 = r2["fdr"]["selected"][:, :2048]
+    assert int(sel1.sum()) >= 20
+    assert sum(bool(sel1[k % T, T + k]) for k in range(n_planted)) >= 20
+    assert np.array_equal(sel1, sel2)
+    for w1_loc, w2_loc in zip(r1["W_local"], r2["W_local"]):
+        np.testing.assert_allclose(w1_loc, w2_loc[:, :2048], atol=1e-4)
+
+    # Direct _lava_from_gram contract: N standardizes diag, n_eff governs rank/skip
+    Z = torch.from_numpy((X_small[:100, :64] - X_small[:100, :64].mean(axis=0, keepdims=True)).astype(np.float64))
+    G_full = Z.T @ Z
+    ntf = np.arange(T, 64, dtype=np.int64)
+    _, _, d_n, _, _, _, _, k_skip = _lava_from_gram(G_full, 100, ntf, tf_idx=tf_idx, n_eff=2)
+    assert k_skip == 0
+    np.testing.assert_allclose(d_n.numpy(), np.full(64, 100.0, dtype=np.float32), atol=1e-4)
+
+
+def _independent_lstsq_gcv_ridge_oracle(
+    Z: np.ndarray,
+    tf_idx: np.ndarray,
+    n_eff: float,
+    batch_labels: np.ndarray | None = None,
+) -> np.ndarray:
+    """Independent NumPy lstsq-residualization + direct GCV ridge oracle (zero _solver calls)."""
+    Z64 = Z.astype(np.float64)
+    N, G = Z64.shape
+    if batch_labels is None:
+        Z_res = Z64 - Z64.mean(axis=0, keepdims=True)
+    else:
+        uniq, inv = np.unique(batch_labels, return_inverse=True)
+        B = np.zeros((N, len(uniq)), dtype=np.float64)
+        B[np.arange(N), inv] = 1.0
+        coef, *_ = np.linalg.lstsq(B, Z64, rcond=None)
+        Z_res = Z64 - B @ coef
+
+    sd = np.sqrt(np.maximum((Z_res ** 2).sum(axis=0) / float(N), 0.0))
+    inv_sd = np.where(sd > 1e-6, 1.0 / np.maximum(sd, 1e-6), 0.0)
+    Z_u = Z_res * inv_sd[None, :]
+    X = Z_u[:, tf_idx]
+    T = len(tf_idx)
+    XtX = X.T @ X
+    ev, _ = np.linalg.eigh(0.5 * (XtX + XtX.T))
+    s2 = np.maximum(ev, 0.0)
+    pos = s2 > 1e-8
+    s_pos = np.sort(s2[pos])
+    s_med2 = float(s_pos[(len(s_pos) - 1) // 2]) if len(s_pos) else 1.0
+    alphas = np.logspace(-2.5, 3.0, 24) * s_med2
+
+    def solve_cols(X_sub: np.ndarray, Y_sub: np.ndarray) -> np.ndarray:
+        G_sub = Y_sub.shape[1]
+        G_xx = X_sub.T @ X_sub
+        G_xy = X_sub.T @ Y_sub
+        y2 = (Y_sub ** 2).sum(axis=0)
+        e_s, V_s = np.linalg.eigh(0.5 * (G_xx + G_xx.T))
+        s2_s = np.maximum(e_s, 0.0)
+        vtxy = V_s.T @ G_xy
+        p_s = s2_s > 1e-8
+        uty2 = np.zeros_like(vtxy)
+        uty2[p_s] = (vtxy[p_s] ** 2) / s2_s[p_s, None]
+        perp2 = np.maximum(y2 - uty2.sum(axis=0), 0.0)
+        gcv = np.empty((len(alphas), G_sub), dtype=np.float64)
+        for ki, a in enumerate(alphas):
+            shrink2 = (a / (s2_s + a)) ** 2
+            rss = perp2 + (shrink2[:, None] * uty2).sum(axis=0)
+            df = float((s2_s / (s2_s + a)).sum())
+            gap = 1.0 - df / max(float(n_eff), 1.0)
+            gcv[ki] = rss / (max(gap, 1e-3) ** 2) if gap > 1e-6 else (1e30 - ki * 1e20)
+        bi = np.argmin(gcv, axis=0)
+        log_a = np.log(alphas)
+        step = float(log_a[1] - log_a[0])
+        ar = np.arange(G_sub)
+        g0 = gcv[bi, ar]
+        gm = gcv[np.maximum(bi - 1, 0), ar]
+        gp = gcv[np.minimum(bi + 1, len(alphas) - 1), ar]
+        denom = gm - 2.0 * g0 + gp
+        interior = (bi > 0) & (bi < len(alphas) - 1) & (denom > 1e-12)
+        delta = np.where(interior, np.clip(0.5 * (gm - gp) / np.where(interior, denom, 1.0), -0.5, 0.5), 0.0)
+        a_star = np.exp(log_a[bi] + delta * step)
+        W_sub = np.empty((X_sub.shape[1], G_sub), dtype=np.float64)
+        for j in range(G_sub):
+            W_sub[:, j] = np.linalg.solve(G_xx + a_star[j] * np.eye(X_sub.shape[1]), G_xy[:, j])
+        return W_sub
+
+    W = np.zeros((T, G), dtype=np.float64)
+    tf_set = set(tf_idx.tolist())
+    non_tf = [g for g in range(G) if g not in tf_set]
+    W[:, non_tf] = solve_cols(X, Z_u[:, non_tf])
+    for p, g in enumerate(tf_idx):
+        keep = [i for i in range(T) if i != p]
+        W[keep, g] = solve_cols(X[:, keep], Z_u[:, [g]])[:, 0]
+    return W.astype(np.float32)
+
+
+def test_batch_key_absolute_dof_oracle_with_cross_batch_split_key():
+    """Dense and matrix-free batch_key fits match explicit lstsq dummy-regression ridge with exact N-D and per-half DOF."""
+    from nomos._canonical import mirror_fdr_ebh
+    from nomos._solver import _balanced_group_split, fit_nomos_core
+
+    rng = np.random.default_rng(77)
+    N, D, T, G = 120, 36, 11, 64
+    batches = np.sort(np.arange(N) % D)
+    # split_key cuts across batches: 0..9 only in S0, 10..21 split across S0/S1, 22..35 only in S1
+    split_labels = np.empty(N, dtype=object)
+    for b in range(D):
+        idx = np.where(batches == b)[0]
+        if b < 10:
+            split_labels[idx] = "S0"
+        elif b < 22:
+            split_labels[idx[: len(idx) // 2]] = "S0"
+            split_labels[idx[len(idx) // 2 :]] = "S1"
+        else:
+            split_labels[idx] = "S1"
+
+    X = rng.standard_normal((N, G)).astype(np.float32)
+    for k in range(28):
+        X[:, T + k] = 1.2 * X[:, k % T] + 0.5 * rng.standard_normal(N).astype(np.float32)
+    X += rng.standard_normal((D, G)).astype(np.float32)[batches] * 3.0
+    X_mf = np.concatenate([X, np.zeros((N, 2049 - G), dtype=np.float32)], axis=1)
+    tf_idx = np.arange(T, dtype=np.int64)
+
+    r_d = fit_nomos_core(X, tf_idx, batch_labels=batches, split_labels=split_labels, compute_fdr=True, device="cpu", seed=42)
+    r_m = fit_nomos_core(X_mf, tf_idx, batch_labels=batches, split_labels=split_labels, compute_fdr=True, device="cpu", seed=42)
+    assert r_d["K_conf"] == 0 and r_m["K_conf"] == 0
+
+    Z = r_d["transform"].transform_chunk_torch(X, 0, N, torch.device("cpu"), apply_copula=True).numpy().astype(np.float64)
+    W_oracle = _independent_lstsq_gcv_ridge_oracle(Z, tf_idx, n_eff=N - D, batch_labels=batches)
+    W_wrong_N = _independent_lstsq_gcv_ridge_oracle(Z, tf_idx, n_eff=N, batch_labels=batches)
+
+    h1 = _balanced_group_split(split_labels)
+    h2 = ~h1
+    D_h1 = len(np.unique(batches[h1]))
+    D_h2 = len(np.unique(batches[h2]))
+    assert D_h1 < D and D_h2 < D and D_h1 != D_h2
+    W1_o = _independent_lstsq_gcv_ridge_oracle(Z[h1], tf_idx, n_eff=int(h1.sum()) - D_h1, batch_labels=batches[h1])
+    W2_o = _independent_lstsq_gcv_ridge_oracle(Z[h2], tf_idx, n_eff=int(h2.sum()) - D_h2, batch_labels=batches[h2])
+    M_oracle = mirror_fdr_ebh(W1_o, W2_o, tf_idx)["mirror"]
+
+    W1_wrong_nh = _independent_lstsq_gcv_ridge_oracle(Z[h1], tf_idx, n_eff=int(h1.sum()), batch_labels=batches[h1])
+    W2_wrong_nh = _independent_lstsq_gcv_ridge_oracle(Z[h2], tf_idx, n_eff=int(h2.sum()), batch_labels=batches[h2])
+    M_wrong_nh = mirror_fdr_ebh(W1_wrong_nh, W2_wrong_nh, tf_idx)["mirror"]
+
+    W1_wrong_D = _independent_lstsq_gcv_ridge_oracle(Z[h1], tf_idx, n_eff=int(h1.sum()) - D, batch_labels=batches[h1])
+    W2_wrong_D = _independent_lstsq_gcv_ridge_oracle(Z[h2], tf_idx, n_eff=int(h2.sum()) - D, batch_labels=batches[h2])
+    M_wrong_D = mirror_fdr_ebh(W1_wrong_D, W2_wrong_D, tf_idx)["mirror"]
+
+    # Confirm the oracle discriminates N-D vs N and per-half Nh-D_h vs Nh / Nh-D
+    assert float(np.max(np.abs(W_oracle - W_wrong_N))) > 0.05
+    assert float(np.max(np.abs(M_oracle - M_wrong_nh))) > 0.05
+    assert float(np.max(np.abs(M_oracle - M_wrong_D))) > 0.05
+
+    np.testing.assert_allclose(r_d["W"], W_oracle, atol=1e-4)
+    np.testing.assert_allclose(r_m["W"][:, :G], W_oracle, atol=1e-4)
+    np.testing.assert_allclose(r_d["fdr"]["mirror"], M_oracle, atol=1e-4)
+    np.testing.assert_allclose(r_m["fdr"]["mirror"][:, :G], M_oracle, atol=1e-4)
+
+
+def test_tiny_dof_batch_strata_parity_across_2048_2049():
+    """Tiny-DOF noise strata stay bounded/consistent; planted N-D>=3 strata avoid matrix-free W_pert collapse."""
+    from nomos._solver import fit_nomos_core
+
+    tf_idx = np.arange(8, dtype=np.int64)
+    # 1- and 2-DOF pure noise: check finiteness, boundedness, and dense/matrix-free parity only
+    for D in (98, 99):
+        rng = np.random.default_rng(42 + D)
+        X_small = rng.standard_normal((100, 2048)).astype(np.float32)
+        X_big = np.concatenate([X_small, np.zeros((100, 1), dtype=np.float32)], axis=1)
+        batches = np.arange(100) % D
+        rng.shuffle(batches)
+
+        r1 = fit_nomos_core(X_small, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+        r2 = fit_nomos_core(X_big, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+
+        assert np.isfinite(r1["W"]).all() and float(np.max(np.abs(r1["W"]))) < 1.0
+        assert np.isfinite(r2["W"]).all() and float(np.max(np.abs(r2["W"]))) < 1.0
+        assert np.isfinite(r1["W_pert"]).all() and float(np.max(np.abs(r1["W_pert"]))) < 5.0
+        assert np.isfinite(r2["W_pert"]).all() and float(np.max(np.abs(r2["W_pert"]))) < 5.0
+        np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
+        np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+        np.testing.assert_allclose(r1["fdr"]["mirror"], r2["fdr"]["mirror"][:, :2048], atol=1e-4)
+        assert np.array_equal(r1["fdr"]["selected"], r2["fdr"]["selected"][:, :2048])
+
+    # Planted signal with N - D = 4 (>= 3, <= T + 2): matrix-free W_pert must not collapse to 0
+    rng = np.random.default_rng(138)
+    N, D = 100, 96
+    X_small = rng.standard_normal((N, 2048)).astype(np.float32)
+    for k in range(30):
+        X_small[:, 8 + k] = 1.5 * X_small[:, k % 8] + 0.3 * rng.standard_normal(N).astype(np.float32)
+    X_big = np.concatenate([X_small, np.zeros((N, 1), dtype=np.float32)], axis=1)
+    batches = np.arange(N) % D
+    rng.shuffle(batches)
+
+    r1 = fit_nomos_core(X_small, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+    r2 = fit_nomos_core(X_big, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+
+    assert np.isfinite(r1["W_pert"]).all() and float(np.max(np.abs(r1["W_pert"]))) > 0.05
+    assert np.isfinite(r2["W_pert"]).all() and float(np.max(np.abs(r2["W_pert"]))) > 0.05
+    np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["fdr"]["mirror"], r2["fdr"]["mirror"][:, :2048], atol=1e-4)
+    assert np.array_equal(r1["fdr"]["selected"], r2["fdr"]["selected"][:, :2048])
+
+
+def test_no_batch_underdetermined_n_lt_2t_nullspace_cleanup():
+    """When batch_key=None and N < 2T, null-space eigenvalue zeroing keeps split-half weights aligned to float64."""
+    from nomos._canonical import canonical_row_fingerprints, canonical_row_order, mirror_fdr_ebh
+    from nomos._solver import fit_nomos_core
+
+    T, G = 32, 64
+    tf_idx = np.arange(T, dtype=np.int64)
+    for N in (40, 24):
+        rng = np.random.default_rng(200 + N)
+        X = rng.standard_normal((N, G)).astype(np.float32) + 5.0
+        for k in range(24):
+            X[:, T + k] += 1.5 * X[:, k % T]
+        X_mf = np.concatenate([X, np.zeros((N, 2049 - G), dtype=np.float32)], axis=1)
+
+        r_d = fit_nomos_core(X, tf_idx, batch_labels=None, compute_fdr=True, device="cpu", seed=42)
+        r_m = fit_nomos_core(X_mf, tf_idx, batch_labels=None, compute_fdr=True, device="cpu", seed=42)
+        assert r_d["K_conf"] == 0 and r_m["K_conf"] == 0
+
+        np.testing.assert_allclose(r_d["W"], r_m["W"][:, :G], atol=1e-3)
+        np.testing.assert_allclose(r_d["W_pert"], r_m["W_pert"][:, :G], atol=1e-3)
+        np.testing.assert_allclose(r_d["fdr"]["mirror"], r_m["fdr"]["mirror"][:, :G], atol=1e-3)
+
+        Z = r_d["transform"].transform_chunk_torch(X, 0, N, torch.device("cpu"), apply_copula=True).numpy().astype(np.float64)
+        fp1, fp2 = canonical_row_fingerprints(X)
+        ord_r = canonical_row_order(fp1, fp2, 42)
+        h1 = np.zeros(N, dtype=bool)
+        h1[ord_r[: N // 2]] = True
+        W1_o = _independent_lstsq_gcv_ridge_oracle(Z[h1], tf_idx, n_eff=int(h1.sum()), batch_labels=None)
+        W2_o = _independent_lstsq_gcv_ridge_oracle(Z[~h1], tf_idx, n_eff=int((~h1).sum()), batch_labels=None)
+        M_o = mirror_fdr_ebh(W1_o, W2_o, tf_idx)["mirror"]
+        np.testing.assert_allclose(r_d["fdr"]["mirror"], M_o, atol=1.5e-2)
+        np.testing.assert_allclose(r_m["fdr"]["mirror"][:, :G], M_o, atol=1.5e-2)
