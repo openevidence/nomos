@@ -512,6 +512,7 @@ class Nomos:
 
         if g_act >= 2 and len(tf_act_cols) >= 1:
             x_act_view = _ActiveColumnView(X_obs, active_idx)
+            n_batches_obs = int(len(np.unique(batch_obs)))
             z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, c_link, max_val, fdr_bundle = measure_expression(
                 x_act_view, batch_obs, dev, chunk_size=self.chunk_size, compute_fdr=compute_fdr, tf_idx=tf_act_cols
             )
@@ -520,6 +521,7 @@ class Nomos:
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
                 prior_mask=mask_act,
+                n_eff=(dim if n_batches_obs > 1 else None),
             )
             del z_sq, z_lg
 
@@ -771,13 +773,16 @@ class Nomos:
                         tfr_g = np.where(tfm_g)[0]; tfc_g = o2ag[tf_idx[tfm_g]]
                         if len(tfc_g) >= 1:
                             vg = _ActiveColumnView(Xg_sub, act_g)
+                            batch_g = batch_arr[g_mask]
+                            n_batches_g = int(len(np.unique(batch_g)))
                             zg_sq, zg_lg, pg_sub, eg, scg, dg, _, _, _ = measure_expression(
-                                vg, batch_arr[g_mask], dev, chunk_size=self.chunk_size, compute_fdr=False
+                                vg, batch_g, dev, chunk_size=self.chunk_size, compute_fdr=False
                             )
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
                             wg_act, _, _ = infer_unified_grn(
                                 zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev),
                                 prior_mask=mg_act,
+                                n_eff=(dg if n_batches_g > 1 else None),
                             )
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()
