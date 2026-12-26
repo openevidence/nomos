@@ -2235,7 +2235,13 @@ def infer_unified_grn(
             cs_off = cs[cs < 0.999999]
             c2_m = float(cs_off.square().mean().item())
             c4_m = float(cs_off.pow(4).mean().item())
-            kurt_c = c4_m / max(c2_m * c2_m, 1e-12)
+            if n_eff is not None:
+                # Within-batch centering on tiny batches (per=2,3) creates antipodal negative cosines (c_ij = -1, -0.5);
+                # cap kurtosis by 2 * E[c_+^4] (exact on symmetric nulls, unchanged on positive multi-lineage clusters).
+                c4_pos = float(cs_off.clamp_min(0.0).pow(4).mean().item())
+                kurt_c = min(c4_m, 2.0 * c4_pos) / max(c2_m * c2_m, 1e-12)
+            else:
+                kurt_c = c4_m / max(c2_m * c2_m, 1e-12)
             ev_cs = _fast_eigh(0.5 * (cs + cs.T))[0].clamp_min(0.0)
             k_wick = 3.0 + 6.0 * float((ev_cs.pow(4).sum() / ev_cs.square().sum().square().clamp_min(1e-24)).item())
             nu_c_eiv = 1.0 / max(c2_m, 1e-6)
