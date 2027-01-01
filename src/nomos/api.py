@@ -963,15 +963,18 @@ class Nomos:
 
         if g_act >= 2 and len(tf_act_cols) >= 1:
             x_act_view = _ActiveColumnView(X_obs, active_idx)
+            n_batches_obs = int(len(np.unique(batch_obs)))
             z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, c_link, max_val, fdr_bundle = measure_expression(
                 x_act_view, batch_obs, dev, chunk_size=self.chunk_size, compute_fdr=compute_fdr, tf_idx=tf_act_cols
             )
             mask_act = mask_arr[np.ix_(tf_act_rows, active_idx)] if mask_arr is not None else None
             tf_act_t = torch.as_tensor(tf_act_cols, dtype=torch.long, device=dev)
+            n_dof_obs = dim if n_batches_obs > 1 else n_obs
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
                 x_view=x_act_view, batch_ids=batch_obs, c_link=c_link, max_val=max_val,
                 chunk_size=self.chunk_size,
+                n_eff=(dim if n_batches_obs > 1 else None),
             )
             if mask_act is not None and (prior_arr is not None or pert_arr is not None):
                 complete = g_act == G and len(tf_act_rows) == T
@@ -981,7 +984,7 @@ class Nomos:
                     dtype = beta_act.dtype if complete else beta_std.dtype
                     feedback = np.zeros((T, T), dtype=dtype)
                     feedback[np.ix_(tf_act_rows, tf_act_rows)] = beta_act[:, tf_act_cols]
-            _condition_support(w_act, beta_act, z_sq, scale_act, tf_act_t, n_obs, mask_act)
+            _condition_support(w_act, beta_act, z_sq, scale_act, tf_act_t, n_dof_obs, mask_act)
             del z_sq, z_lg
 
             if g_act == G and len(tf_act_rows) == T:
@@ -1327,21 +1330,24 @@ class Nomos:
                             inc_g = (elig_g & mask_arr) if mask_arr is not None else elig_g.copy()
                             vg = _ActiveColumnView(Xg_sub, act_g)
                             batch_g = batch_arr[g_obs_mask]
+                            n_batches_g = int(len(np.unique(batch_g)))
                             zg_sq, zg_lg, pg_sub, eg, scg, dg, c_link_g, max_val_g, fdr_bundle_g = measure_expression(
                                 vg, batch_g, dev, chunk_size=self.chunk_size,
                                 compute_fdr=compute_fdr, tf_idx=tfc_g,
                             )
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
                             tg = torch.as_tensor(tfc_g, dtype=torch.long, device=dev)
+                            n_dof_g = dg if n_batches_g > 1 else ng
                             wg_act, bg_act, _ = infer_unified_grn(
                                 zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, tg,
                                 x_view=vg, batch_ids=batch_g, c_link=c_link_g, max_val=max_val_g,
                                 chunk_size=self.chunk_size,
+                                n_eff=(dg if n_batches_g > 1 else None),
                             )
                             if mg_act is not None and (prior_arr is not None or pert_arr is not None):
                                 state_ref = np.zeros_like(wg_full)
                                 state_ref[np.ix_(tfr_g, act_g)] = wg_act
-                            _condition_support(wg_act, bg_act, zg_sq, scg, tg, ng, mg_act)
+                            _condition_support(wg_act, bg_act, zg_sq, scg, tg, n_dof_g, mg_act)
                             del zg_sq, zg_lg, bg_act
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             if compute_fdr and fdr_bundle_g is not None:

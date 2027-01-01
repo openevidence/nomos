@@ -273,60 +273,70 @@ def _unified_whitened_pearl_channel(
             sk, ut_z, tau_s_t = _krylov_non_tf_spikes(obj_cpu, ntf_idx, tf_t, act_all, n_obs, device)
             tau2 = float(tau_s_t.item()) ** 2
         elif z_dev is None:
-            m_dual = int(obj_cpu.shape[0])
-            ntf_c = ntf_idx.cpu() if obj_cpu.device.type == "cpu" else ntf_idx
-            kd = torch.zeros((m_dual, m_dual), dtype=torch.float64, device=device)
-            for j0 in range(0, gn, 4096):
-                j1 = min(gn, j0 + 4096)
-                zb = obj_cpu[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
-                kd.add_((zb @ zb.T).double())
-                del zb
-            kd = 0.5 * (kd + kd.T)
-            ev_d, u_d, median_ev = _leading_eigh(kd, 96, min(n_obs, gn))
-            ev_n = ev_d.clamp_min(0.0).flip(0)
-            u_n = u_d.flip(1)
             ms = min(n_obs, gn)
-            bmp = float(ms) / float(max(n_obs, gn))
-            om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
-            tau2 = (om * om) * max(median_ev, 1e-8)
-            k_max = min(96, gn // 2, max(1, n_obs // 10))
-            ks = min(int((ev_n[:ms] > tau2).sum().item()), k_max)
-            if ks > 0:
-                sk = ev_n[:ks].clamp_min(1e-12).sqrt()
-                ut_z = torch.zeros((ks, g), dtype=torch.float64, device=device)
-                uf_sel = u_n[:, :ks].to(work_dtype(torch))
-                for j0 in range(0, g, 4096):
-                    j1 = min(g, j0 + 4096)
-                    zb = obj_cpu[:, j0:j1].to(device=device, dtype=work_dtype(torch))
-                    ut_z[:, j0:j1] = (uf_sel.T @ zb).double()
-                    del zb
-                del uf_sel
-            else:
+            if ms < 3:
                 sk = torch.zeros(0, dtype=torch.float64, device=device)
                 ut_z = torch.zeros((0, g), dtype=torch.float64, device=device)
-            del kd, u_d, u_n
-        else:
-            z_ntf = z_dev[:, ntf_idx]
-            m_dual = int(z_ntf.shape[0])
-            if m_dual < gn:
-                kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_dual * gn > 15_000_000) else (z_ntf.double() @ z_ntf.double().T)
+                tau2 = 1.0
+            else:
+                m_dual = int(obj_cpu.shape[0])
+                ntf_c = ntf_idx.cpu() if obj_cpu.device.type == "cpu" else ntf_idx
+                kd = torch.zeros((m_dual, m_dual), dtype=torch.float64, device=device)
+                for j0 in range(0, gn, 4096):
+                    j1 = min(gn, j0 + 4096)
+                    zb = obj_cpu[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
+                    kd.add_((zb @ zb.T).double())
+                    del zb
                 kd = 0.5 * (kd + kd.T)
-                ev_d, u_d, median_ev = _leading_eigh(kd, 96, min(n_obs, gn))
+                ev_d, u_d, median_ev = _leading_eigh(kd, 96, ms)
                 ev_n = ev_d.clamp_min(0.0).flip(0)
                 u_n = u_d.flip(1)
-                ms = min(n_obs, gn)
                 bmp = float(ms) / float(max(n_obs, gn))
                 om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
                 tau2 = (om * om) * max(median_ev, 1e-8)
-                k_max = min(96, gn // 2, max(1, n_obs // 10))
+                k_max = min(96, gn // 2, max(1, n_obs // 10), max(0, ms - 2))
                 ks = min(int((ev_n[:ms] > tau2).sum().item()), k_max)
                 if ks > 0:
                     sk = ev_n[:ks].clamp_min(1e-12).sqrt()
-                    ut_z = (u_n[:, :ks].to(z_dev.dtype).T @ z_dev).double()
+                    ut_z = torch.zeros((ks, g), dtype=torch.float64, device=device)
+                    uf_sel = u_n[:, :ks].to(work_dtype(torch))
+                    for j0 in range(0, g, 4096):
+                        j1 = min(g, j0 + 4096)
+                        zb = obj_cpu[:, j0:j1].to(device=device, dtype=work_dtype(torch))
+                        ut_z[:, j0:j1] = (uf_sel.T @ zb).double()
+                        del zb
+                    del uf_sel
                 else:
                     sk = torch.zeros(0, dtype=torch.float64, device=device)
                     ut_z = torch.zeros((0, g), dtype=torch.float64, device=device)
                 del kd, u_d, u_n
+        else:
+            z_ntf = z_dev[:, ntf_idx]
+            m_dual = int(z_ntf.shape[0])
+            if m_dual < gn:
+                ms = min(n_obs, gn)
+                if ms < 3:
+                    sk = torch.zeros(0, dtype=torch.float64, device=device)
+                    ut_z = torch.zeros((0, g), dtype=torch.float64, device=device)
+                    tau2 = 1.0
+                else:
+                    kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_dual * gn > 15_000_000) else (z_ntf.double() @ z_ntf.double().T)
+                    kd = 0.5 * (kd + kd.T)
+                    ev_d, u_d, median_ev = _leading_eigh(kd, 96, ms)
+                    ev_n = ev_d.clamp_min(0.0).flip(0)
+                    u_n = u_d.flip(1)
+                    bmp = float(ms) / float(max(n_obs, gn))
+                    om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
+                    tau2 = (om * om) * max(median_ev, 1e-8)
+                    k_max = min(96, gn // 2, max(1, n_obs // 10), max(0, ms - 2))
+                    ks = min(int((ev_n[:ms] > tau2).sum().item()), k_max)
+                    if ks > 0:
+                        sk = ev_n[:ks].clamp_min(1e-12).sqrt()
+                        ut_z = (u_n[:, :ks].to(z_dev.dtype).T @ z_dev).double()
+                    else:
+                        sk = torch.zeros(0, dtype=torch.float64, device=device)
+                        ut_z = torch.zeros((0, g), dtype=torch.float64, device=device)
+                    del kd, u_d, u_n
             else:
                 gram_full = 0.5 * ((z_dev.double().T @ z_dev.double()) + (z_dev.double().T @ z_dev.double()).T)
                 sk, ut_z, tau_s_t = _krylov_non_tf_spikes(gram_full, ntf_idx, tf_t, act_all, n_obs, device)
@@ -509,14 +519,19 @@ def conditional_ranks(
         weights_ref = torch.as_tensor(weights_ref, dtype=torch.float64, device=device)
     # Each channel contributes one correlated estimate, its sign vote, and
     # one magnitude *before* testing sign agreement. Consume it immediately.
-    proj_rank, is_gram = fdr_bundle[6:]
+    proj_rank, is_gram = fdr_bundle[6:8]
+    fb_meta = fdr_bundle[8] if (len(fdr_bundle) > 8 and isinstance(fdr_bundle[8], dict)) else None
+    n_eff_contrast = int(fb_meta["n_eff_contrast"]) if (fb_meta is not None and "n_eff_contrast" in fb_meta) else int(n_obs)
+    n_eff_ln = int(fb_meta["n_eff_ln"]) if (fb_meta is not None and "n_eff_ln" in fb_meta) else int(n_obs)
+    proj_df = float(fb_meta["proj_df"]) if (fb_meta is not None and "proj_df" in fb_meta) else float(proj_rank)
+    slot_n_obs = {1: n_eff_contrast, 2: n_eff_ln, 3: n_eff_contrast}
     df_tf = df_conf = 0.0
     for slot in (1, 2, 3):
         obj = fdr_bundle[slot]
         if callable(obj):
             obj = obj()
         p, bare, degree, latent = _unified_whitened_pearl_channel(
-            obj, is_gram, n_obs, tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
+            obj, is_gram, slot_n_obs[slot], tf_t, included, device, e_tf_bar=e_tf_bar, e_rel=e_rel)
         if is_list_fb:
             fdr_bundle[slot] = None
         del obj
@@ -537,7 +552,7 @@ def conditional_ranks(
                 unmasked += bare
         del p, bare
 
-    nu_hom = max(float(n_obs) - float(proj_rank) - df_tf - df_conf - 3.0, 4.0)
+    nu_hom = max(float(n_obs) - proj_df - df_tf - df_conf - 3.0, 4.0)
     if native:
         white = xp.maximum(fdr_bundle[4], fdr_bundle[5])
         min_corr.masked_fill_(sign == 0, 0.)
