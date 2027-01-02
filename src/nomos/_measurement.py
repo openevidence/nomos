@@ -214,6 +214,99 @@ class _ActiveColumnView:
             self._csr_indices = None
             self._csr_data = None
 
+    @property
+    def has_active_csr(self) -> bool:
+        return (self._csr_indptr is not None) or (self._csr_remap is not None)
+
+    def csr_row_slice(self, i0: int, i1: int):
+        """Return active-column CSR (ip_rel, col_idx, raw_vals) for rows [i0:i1] without densifying."""
+        m = i1 - i0
+        if self._csr_indptr is not None:
+            p0, p1 = int(self._csr_indptr[i0]), int(self._csr_indptr[i1])
+            ip_rel = np.asarray(self._csr_indptr[i0 : i1 + 1] - p0, dtype=np.int64)
+            return ip_rel, self._csr_indices[p0:p1], self._csr_data[p0:p1]
+        b = self.base
+        p0, p1 = int(b.indptr[i0]), int(b.indptr[i1])
+        if p1 == p0:
+            return np.zeros(m + 1, dtype=np.int64), np.empty(0, dtype=np.int32), np.empty(0, dtype=b.data.dtype)
+        mapped = self._csr_remap[b.indices[p0:p1]]
+        keep = mapped >= 0
+        if np.all(keep):
+            ip_rel = np.asarray(b.indptr[i0 : i1 + 1] - p0, dtype=np.int64)
+            return ip_rel, mapped, b.data[p0:p1]
+        ip_orig = b.indptr[i0 : i1 + 1] - p0
+        rl = np.diff(ip_orig)
+        if not np.any(keep):
+            return np.zeros(m + 1, dtype=np.int64), np.empty(0, dtype=np.int32), np.empty(0, dtype=b.data.dtype)
+        r_ids = np.repeat(np.arange(m, dtype=np.int32), rl)[keep]
+        rcnt = np.bincount(r_ids, minlength=m)
+        ip_rel = np.empty(m + 1, dtype=np.int64)
+        ip_rel[0] = 0
+        np.cumsum(rcnt, out=ip_rel[1:])
+        return ip_rel, np.ascontiguousarray(mapped[keep], dtype=np.int32), np.ascontiguousarray(b.data[p0:p1][keep])
+
+    def build_active_csc(self):
+        """Build active-column CSC matrix in O(nnz) bounded RAM for any CSR view (including >25M nnz)."""
+        n, g = self.shape
+        if self._csr_indptr is not None:
+            csr = sparse.csr_matrix((self._csr_data, self._csr_indices, self._csr_indptr), shape=(n, g), copy=False)
+            return csr.tocsc()
+        if self._csr_remap is None:
+            return None
+        b = self.base
+        remap = self._csr_remap
+        nnz_b = int(b.nnz)
+        if nnz_b == 0:
+            return sparse.csc_matrix((n, g), dtype=b.data.dtype)
+        # Pass 1: count active nonzeros per column in bounded chunks
+        col_cnt = np.zeros(g, dtype=np.int64)
+        n_dropped = 0
+        step_nnz = 4_000_000
+        for p0 in range(0, nnz_b, step_nnz):
+            p1 = min(nnz_b, p0 + step_nnz)
+            m_c = remap[b.indices[p0:p1]]
+            k_c = m_c >= 0
+            if np.all(k_c):
+                col_cnt += np.bincount(m_c, minlength=g)
+            else:
+                n_dropped += int(m_c.size) - int(np.count_nonzero(k_c))
+                col_cnt += np.bincount(m_c[k_c], minlength=g)
+        if n_dropped == 0:
+            mapped_all = remap[b.indices]
+            csr = sparse.csr_matrix((b.data, mapped_all, b.indptr), shape=(n, g), copy=False)
+            csc = csr.tocsc()
+            del mapped_all, csr
+            return csc
+        indptr_c = np.empty(g + 1, dtype=np.int64)
+        indptr_c[0] = 0
+        np.cumsum(col_cnt, out=indptr_c[1:])
+        tot_act = int(indptr_c[-1])
+        idx_dt = np.int32 if n <= 2_147_483_647 else np.int64
+        indices_c = np.empty(tot_act, dtype=idx_dt)
+        data_c = np.empty(tot_act, dtype=b.data.dtype)
+        if tot_act == 0:
+            return sparse.csc_matrix((data_c, indices_c, indptr_c), shape=(n, g), copy=False)
+        pos = indptr_c[:-1].copy()
+        rb = max(256, min(8192, (4_000_000 * max(n, 1)) // max(nnz_b, 1)))
+        for i0 in range(0, n, rb):
+            i1 = min(n, i0 + rb)
+            ip_rel, col_sl, val_sl = self.csr_row_slice(i0, i1)
+            if val_sl.size == 0:
+                continue
+            ch_csc = sparse.csr_matrix((val_sl, col_sl, ip_rel), shape=(i1 - i0, g), copy=False).tocsc()
+            cp = ch_csc.indptr
+            ci = ch_csc.indices
+            cd = ch_csc.data
+            nz_cols = np.flatnonzero(cp[1:] > cp[:-1])
+            for j in nz_cols:
+                a0, a1 = int(cp[j]), int(cp[j + 1])
+                dst0 = int(pos[j])
+                dst1 = dst0 + (a1 - a0)
+                indices_c[dst0:dst1] = ci[a0:a1].astype(idx_dt, copy=False) + i0
+                data_c[dst0:dst1] = cd[a0:a1]
+                pos[j] = dst1
+        return sparse.csc_matrix((data_c, indices_c, indptr_c), shape=(n, g), copy=False)
+
     def clear_gpu_cache(self) -> None:
         self._gpu_csr_cache = None
         self._gpu_dense_cache = None

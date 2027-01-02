@@ -17,4 +17,4 @@ __all__ = [
     "load_tf_names",
     "read_pbx",
 ]
-__version__ = "2.13.1"
+__version__ = "2.13.2"

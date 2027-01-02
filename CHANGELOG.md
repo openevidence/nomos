@@ -1,6 +1,16 @@
 # Changelog
 
 
+
+## [2.13.2] - 2027-01-01
+
+### Summary
+NOMOS v2.13.2 eliminates dense `G x G` Gram allocations on wide (`G > N`) cohorts and preserves sparse CSR column streaming across `> 25M`-nonzero and `batch_key` inputs. Model inference accuracy, 5-class null calibration, and all six bundled CUDA binaries are unchanged from v2.13.1.
+
+### Fixed
+- **Universal dual-factor path for wide (`G > N`) inputs (`src/nomos/_response.py`):** Removed the `16M`-entry fallback to four dense float64 `G x G` `_GramBuf` allocations in `_unclosed_boxcox_and_knockout` and `_build_vdw_rep`, always using the smaller `(N x G)` `dual_factor` whenever `G > N` (with CPU-hosted 4,096-column GPU streaming in `_dual_subspace_and_moments`, `_extract_rtt_rtg`, and `_deconfound_rep_sq`). Cuts peak memory `2.07x` on CPU and `3.99x` VRAM (`2.79x` total Host+VRAM) on real `3,000 x 20,000` human integer counts (`r > 0.999999999998`, `1,000 / 1,000` top-1k edge overlap), and eliminates 24 GiB L4 OOM on `5,000 x 36,601` whole-genome cohorts (`5.6 GiB` VRAM vs CUDA OOM in `v2.13.1`).
+- **Multi-threaded GPU host preparation with `n_threads` scoping (`src/nomos/_backend.py`, `src/nomos/_response.py`):** Pure-NumPy host preparation passes now parallelize across CPU threads during CUDA fits while entering `_numpy.thread_scope(n_threads)` unconditionally so `n_threads` and cgroup limits are respected and the thread pool is reused across panels (`1.53x` faster Open-13 L4 wall time with `max |dW| <= 4.44e-14`, `0.0` on all 4 large single-cell cohorts).
+- **One-pass sparse column index & per-batch zero-atom folding (`src/nomos/_measurement.py`, `src/nomos/_response.py`):** Added `has_active_csr`, `csr_row_slice()`, and bounded-RAM `build_active_csc()` on `_ActiveColumnView` plus exact per-batch zero-atom folding in `_stream_batch_harmonization`, `_unclosed_boxcox_and_knockout`, `_build_vdw_rep`, and `tf_and_depth_np`. Keeps `> 25M`-nonzero CSR inputs with inactive columns and `batch_key` CSR cohorts on the sparse path with zero dense `col_strip_np` rescans (`2.80x` faster Box-Cox, `2.36x` faster VdW, `1.54x` faster full fit on `50,000 x 8,000` 4-batch counts, `r = 1.000000000000`).
 ## [2.13.1] - 2026-12-31
 
 ### Summary

@@ -621,7 +621,7 @@ def _dual_subspace_and_moments(
         del z_d
         return _primal_subspace_and_moments(gram, active, tf, n_obs, device)
 
-    on_cpu_big = (m_rows * g > 60_000_000)
+    on_cpu_big = (m_rows * g > 60_000_000) or (m_rows > 1024 and m_rows * g > 16_000_000)
     use_f32 = (g > 4096) or on_cpu_big
 
     if on_cpu_big:
@@ -933,16 +933,25 @@ def _extract_rtt_rtg(rep, active: torch.Tensor, tf: torch.Tensor, device: torch.
         r_tg = mat[tf_c, :].to(device=device, dtype=torch.float64) * active.to(torch.float64)[None, :]
         dc = torch.diagonal(mat).to(device=device, dtype=torch.float64) * active.to(torch.float64)
         return r_tt, r_tg, dc.clamp_min(1e-12)
+    if mat.device.type == "cpu" or mat.numel() > 25_000_000:
+        g_m = int(active.numel())
+        tf_c = tf.cpu() if mat.device.type == "cpu" else tf
+        act_d = active.to(device=device, dtype=work_dtype(torch))
+        z_tf = mat[:, tf_c].to(device=device, dtype=work_dtype(torch)) * act_d[tf][None, :]
+        r_tt = (z_tf.T @ z_tf).double()
+        r_tt = 0.5 * (r_tt + r_tt.T)
+        r_tg = torch.zeros((int(tf.numel()), g_m), dtype=torch.float64, device=device)
+        dc = torch.zeros(g_m, dtype=torch.float64, device=device)
+        for j0 in range(0, g_m, 4096):
+            j1 = min(g_m, j0 + 4096)
+            zb = mat[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_d[j0:j1][None, :]
+            r_tg[:, j0:j1] = (z_tf.T @ zb).double()
+            dc[j0:j1] = zb.square().sum(dim=0, dtype=torch.float64)
+            del zb
+        del z_tf
+        return r_tt, r_tg, dc.clamp_min(1e-12)
     z = mat.to(device)
     zm = z * active.to(z.dtype)[None, :]; del z
-    if zm.numel() > 25_000_000:
-        zf = zm.to(work_dtype(torch)); del zm
-        ztf = zf[:, tf]
-        r_tt = (ztf.T @ ztf).double(); r_tt = 0.5 * (r_tt + r_tt.T)
-        r_tg = (ztf.T @ zf).double()
-        dc = zf.square().sum(dim=0, dtype=torch.float64).clamp_min(1e-12)
-        del zf, ztf
-        return r_tt, r_tg, dc
     z_tf = zm[:, tf]
     r_tt = (z_tf.T @ z_tf).double()
     r_tt = 0.5 * (r_tt + r_tt.T)
@@ -1445,24 +1454,21 @@ def _deconfound_rep_sq(
         r_tt0 = 0.5 * (r_tt0 + r_tt0.T)
         tau_s = float(tau_s_t.item())
     else:
-        zm_dual = mat_sq.to(device) * active.to(mat_sq.dtype)[None, :]
-        ztf_d = zm_dual[:, tf].double()
-        r_tt0 = _symmetric(ztf_d.T @ ztf_d)
-        del ztf_d
-        m_rows = int(zm_dual.shape[0])
+        m_rows = int(mat_sq.shape[0])
         gn_d = int(ntf_idx.numel())
-        if m_rows < gn_d:
-            if m_rows * gn_d > 60_000_000:
-                kd = torch.zeros((m_rows, m_rows), dtype=torch.float64, device=device)
-                for j0 in range(0, gn_d, 4096):
-                    j1 = min(gn_d, j0 + 4096)
-                    zb = zm_dual[:, ntf_idx[j0:j1]].to(work_dtype(torch))
-                    kd.add_((zb @ zb.T).double())
-                    del zb
-            else:
-                z_ntf = zm_dual[:, ntf_idx]
-                kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_rows * gn_d) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
-                del z_ntf
+        if (m_rows < gn_d) and (mat_sq.device.type == "cpu" or m_rows * gn_d > 60_000_000):
+            tf_c = tf.cpu() if mat_sq.device.type == "cpu" else tf
+            ntf_c = ntf_idx.cpu() if mat_sq.device.type == "cpu" else ntf_idx
+            act_d = active.to(device=device, dtype=work_dtype(torch))
+            ztf_d = (mat_sq[:, tf_c].to(device=device, dtype=work_dtype(torch)) * act_d[tf][None, :]).double()
+            r_tt0 = _symmetric(ztf_d.T @ ztf_d)
+            del ztf_d
+            kd = torch.zeros((m_rows, m_rows), dtype=torch.float64, device=device)
+            for j0 in range(0, gn_d, 4096):
+                j1 = min(gn_d, j0 + 4096)
+                zb = mat_sq[:, ntf_c[j0:j1]].to(device=device, dtype=work_dtype(torch))
+                kd.add_((zb @ zb.T).double())
+                del zb
             kd = 0.5 * (kd + kd.T)
             ev_n, u_n, median_ev = _leading_eigh(kd, 96, min(n_obs, gn_d))
             del kd
@@ -1475,16 +1481,49 @@ def _deconfound_rep_sq(
             if ks > 0:
                 sk = ev_n[:ks].clamp_min(1e-12).sqrt()
                 uk_dual = u_n[:, :ks]
-                utr = (uk_dual.to(zm_dual.dtype).T @ zm_dual).double()
+                uk_f = uk_dual.to(work_dtype(torch))
+                utr = torch.zeros((ks, g), dtype=torch.float64, device=device)
+                for j0 in range(0, g, 4096):
+                    j1 = min(g, j0 + 4096)
+                    zb = mat_sq[:, j0:j1].to(device=device, dtype=work_dtype(torch)) * act_d[j0:j1][None, :]
+                    utr[:, j0:j1] = (uk_f.T @ zb).double()
+                    del zb
+                del uk_f
             else:
                 sk = torch.zeros(0, dtype=torch.float64, device=device)
                 utr = torch.zeros((0, g), dtype=torch.float64, device=device)
             del u_n
         else:
-            gram_full = _symmetric(zm_dual.double().T @ zm_dual.double())
-            sk, utr, tau_s_t = _krylov_non_tf_spikes(gram_full, ntf_idx, tf, active, n_obs, device)
-            tau_s = float(tau_s_t.item())
-            del gram_full
+            zm_dual = mat_sq.to(device) * active.to(mat_sq.dtype)[None, :]
+            ztf_d = zm_dual[:, tf].double()
+            r_tt0 = _symmetric(ztf_d.T @ ztf_d)
+            del ztf_d
+            if m_rows < gn_d:
+                z_ntf = zm_dual[:, ntf_idx]
+                kd = (z_ntf.to(work_dtype(torch)) @ z_ntf.to(work_dtype(torch)).T).double() if (m_rows * gn_d) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
+                del z_ntf
+                kd = 0.5 * (kd + kd.T)
+                ev_n, u_n, median_ev = _leading_eigh(kd, 96, min(n_obs, gn_d))
+                del kd
+                ev_n, u_n = ev_n.clamp_min(0.0).flip(0), u_n.flip(1)
+                ms = min(n_obs, gn_d)
+                bmp = float(ms) / float(max(n_obs, gn_d))
+                om = 0.56 * (bmp ** 3) - 0.95 * (bmp ** 2) + 1.82 * bmp + 1.43
+                tau_s = om * math.sqrt(max(median_ev, 1e-8))
+                ks = min(int((ev_n[:ms].sqrt() > tau_s).sum().item()), 96, max(1, ms - 2))
+                if ks > 0:
+                    sk = ev_n[:ks].clamp_min(1e-12).sqrt()
+                    uk_dual = u_n[:, :ks]
+                    utr = (uk_dual.to(zm_dual.dtype).T @ zm_dual).double()
+                else:
+                    sk = torch.zeros(0, dtype=torch.float64, device=device)
+                    utr = torch.zeros((0, g), dtype=torch.float64, device=device)
+                del u_n
+            else:
+                gram_full = _symmetric(zm_dual.double().T @ zm_dual.double())
+                sk, utr, tau_s_t = _krylov_non_tf_spikes(gram_full, ntf_idx, tf, active, n_obs, device)
+                tau_s = float(tau_s_t.item())
+                del gram_full
 
     if sk.numel() == 0:
         del uk_dual, zm_dual
@@ -1509,9 +1548,30 @@ def _deconfound_rep_sq(
         del utr, uk_dual, zm_dual
         return rep_sq, dc_clean, 0.0
 
-    if not is_gram and uk_dual is not None and zm_dual is not None:
-        # Exact dual-factor deflation in place: Z_sub = Z_m - U_k * ((1 - sqrt(1 - w_sh)) * utr)
+    if not is_gram and uk_dual is not None:
+        # Exact dual-factor deflation: Z_sub = Z_m - U_k * ((1 - sqrt(1 - w_sh)) * utr)
         one_minus_d = (1.0 - (1.0 - w_sh).clamp_min(0.0).sqrt())[:, None] * utr
+        if zm_dual is None:
+            m_rows = int(mat_sq.shape[0])
+            dt_z = work_dtype(torch)
+            act_d = active.to(device=device, dtype=dt_z)
+            uk_f = uk_dual.to(dt_z)
+            om_f = one_minus_d.to(dt_z)
+            z_out = ops_for(CPU).empty((m_rows, g), dtype=np.float64 if dt_z == torch.float64 else np.float32)
+            dc_raw = torch.zeros(g, dtype=torch.float64, device=device)
+            for j0 in range(0, g, 4096):
+                j1 = min(g, j0 + 4096)
+                zb = mat_sq[:, j0:j1].to(device=device, dtype=dt_z) * act_d[j0:j1][None, :]
+                zb.sub_(uk_f @ om_f[:, j0:j1])
+                dc_b = zb.square().sum(dim=0, dtype=torch.float64)
+                dc_raw[j0:j1] = dc_b
+                inv_b = torch.where(active[j0:j1], dc_b.clamp_min(1e-4).rsqrt(), 0.0).to(dt_z)
+                zb.mul_(inv_b[None, :])
+                z_out[:, j0:j1] = zb.cpu()
+                del zb
+            del uk_dual, utr, one_minus_d, uk_f, om_f
+            dc_clean = torch.where(active, dc_raw.clamp_min(1e-4), 1.0)
+            return ("dual_factor", z_out), dc_clean, rho_macro
         dt_z = zm_dual.dtype
         zm_dual.sub_(uk_dual.to(dt_z) @ one_minus_d.to(dt_z))
         del uk_dual, utr, one_minus_d
@@ -1741,6 +1801,7 @@ def schur_cate_partial_from_rep(
 
     inv_shr = 1.0 / (s2 + alpha0 + 1e-12) if alpha0 > 0.0 else torch.where(pos_t, 1.0 / s2.clamp_min(1e-8), 0.0)
     b_unrot = v_t @ (inv_shr[:, None] * vtc)
+    del vtc
     r_var = (dc[ntf_idx] - (c_tn * b_unrot).sum(dim=0)).clamp_min(1e-8)
     r_sd = r_var.sqrt()
     inv_rsd = 1.0 / r_sd
@@ -2157,6 +2218,13 @@ class _GramBuf:
         return g_t, diag
 
 
+def _dual_store_device(device: torch.device, n: int, g: int) -> torch.device:
+    """Keep large dual factors CPU-resident on CUDA so _dual_subspace_and_moments / _extract_rtt_rtg stream 4,096-col tiles."""
+    if device is CPU:
+        return CPU
+    return CPU if (int(n) * int(g)) > 15_000_000 else device
+
+
 def _stream_batch_harmonization(x_view, batch_ids, c_link: float, max_val: float, device: torch.device, rb: int):
     """Two-pass exact pooled-within-batch mean/SD harmonization matching _batch_harmonize_strata."""
     if batch_ids is None or x_view is None:
@@ -2169,30 +2237,88 @@ def _stream_batch_harmonization(x_view, batch_ids, c_link: float, max_val: float
     n_b = int(uniq_b.size)
     if n_b <= 1:
         return None
-    cnt = np.zeros((n_b, 1), dtype=np.float64)
-    s1 = np.zeros((n_b, g), dtype=np.float64)
-    for i0 in range(0, n, rb):
-        i1 = min(n, i0 + rb)
-        pr = _link_1d_np(x_view.slice_dense(i0, i1), c_link, max_val)
-        cb = b_codes[i0:i1]
-        for b in range(n_b):
-            mb = cb == b
-            if np.any(mb):
-                sub = pr[mb]
-                cnt[b, 0] += float(sub.shape[0])
-                s1[b] += sub.sum(axis=0)
-    mu_b = s1 / np.maximum(cnt, 1.0)
-    mu_g = s1.sum(axis=0, keepdims=True) / float(max(n, 1))
-    ss_b = np.zeros((n_b, g), dtype=np.float64)
-    for i0 in range(0, n, rb):
-        i1 = min(n, i0 + rb)
-        pr = _link_1d_np(x_view.slice_dense(i0, i1), c_link, max_val)
-        cb = b_codes[i0:i1]
-        for b in range(n_b):
-            mb = cb == b
-            if np.any(mb):
-                diff = pr[mb] - mu_b[b : b + 1]
-                ss_b[b] += np.einsum("ij,ij->j", diff, diff)
+    b_codes = np.asarray(b_codes, dtype=np.int64)
+    has_csr = bool(getattr(x_view, "has_active_csr", getattr(x_view, "_csr_indptr", None) is not None))
+    if has_csr and (n_b * g) <= 4_000_000:
+        cnt = np.bincount(b_codes, minlength=n_b).astype(np.float64)[:, None]
+        rb_s = max(rb, 4096)
+        spans = [(i0, min(n, i0 + rb_s)) for i0 in range(0, n, rb_s)]
+        def _bh_p1(sp_r):
+            i0, i1 = sp_r
+            ip_rel, c_idx, c_dat = x_view.csr_row_slice(i0, i1)
+            if c_dat.size == 0:
+                return None
+            vals = _link_1d_np(c_dat, c_link, max_val)
+            nz = vals != 0.0
+            if not np.any(nz):
+                return None
+            rl = np.diff(ip_rel)
+            rn = np.repeat(np.arange(i1 - i0, dtype=np.int64), rl)[nz]
+            cn = c_idx[nz].astype(np.int64, copy=False)
+            vn = vals[nz]
+            flat = b_codes[i0 + rn] * g + cn
+            return (
+                np.bincount(flat, weights=vn, minlength=n_b * g),
+                np.bincount(flat, minlength=n_b * g),
+            )
+        s1 = np.zeros(n_b * g, dtype=np.float64)
+        nz_cnt = np.zeros(n_b * g, dtype=np.int64)
+        host_b = ops_for(CPU)
+        p1_res = host_b.parallel_columns(_bh_p1, spans) if len(spans) > 1 else [_bh_p1(s) for s in spans]
+        for part in p1_res:
+            if part is not None:
+                s1 += part[0]; nz_cnt += part[1]
+        s1 = s1.reshape(n_b, g)
+        mu_b = s1 / np.maximum(cnt, 1.0)
+        mu_g = s1.sum(axis=0, keepdims=True) / float(max(n, 1))
+        n_zero_bg = cnt - nz_cnt.reshape(n_b, g).astype(np.float64)
+        ss_flat = (n_zero_bg * (mu_b * mu_b)).ravel()
+        def _bh_p2(sp_r):
+            i0, i1 = sp_r
+            ip_rel, c_idx, c_dat = x_view.csr_row_slice(i0, i1)
+            if c_dat.size == 0:
+                return None
+            vals = _link_1d_np(c_dat, c_link, max_val)
+            nz = vals != 0.0
+            if not np.any(nz):
+                return None
+            rl = np.diff(ip_rel)
+            rn = np.repeat(np.arange(i1 - i0, dtype=np.int64), rl)[nz]
+            cn = c_idx[nz].astype(np.int64, copy=False)
+            vn = vals[nz]
+            bn = b_codes[i0 + rn]
+            diff = vn - mu_b[bn, cn]
+            return np.bincount(bn * g + cn, weights=diff * diff, minlength=n_b * g)
+        p2_res = host_b.parallel_columns(_bh_p2, spans) if len(spans) > 1 else [_bh_p2(s) for s in spans]
+        for part in p2_res:
+            if part is not None:
+                ss_flat += part
+        ss_b = ss_flat.reshape(n_b, g)
+    else:
+        cnt = np.zeros((n_b, 1), dtype=np.float64)
+        s1 = np.zeros((n_b, g), dtype=np.float64)
+        for i0 in range(0, n, rb):
+            i1 = min(n, i0 + rb)
+            pr = _link_1d_np(x_view.slice_dense(i0, i1), c_link, max_val)
+            cb = b_codes[i0:i1]
+            for b in range(n_b):
+                mb = cb == b
+                if np.any(mb):
+                    sub = pr[mb]
+                    cnt[b, 0] += float(sub.shape[0])
+                    s1[b] += sub.sum(axis=0)
+        mu_b = s1 / np.maximum(cnt, 1.0)
+        mu_g = s1.sum(axis=0, keepdims=True) / float(max(n, 1))
+        ss_b = np.zeros((n_b, g), dtype=np.float64)
+        for i0 in range(0, n, rb):
+            i1 = min(n, i0 + rb)
+            pr = _link_1d_np(x_view.slice_dense(i0, i1), c_link, max_val)
+            cb = b_codes[i0:i1]
+            for b in range(n_b):
+                mb = cb == b
+                if np.any(mb):
+                    diff = pr[mb] - mu_b[b : b + 1]
+                    ss_b[b] += np.einsum("ij,ij->j", diff, diff)
     sd_b = np.sqrt(np.maximum(ss_b / np.maximum(cnt, 1.0), 0.0))
     p_sd = np.sqrt(np.maximum(ss_b.sum(axis=0, keepdims=True) / float(max(n, 1)), 0.0))
     floor_sd = np.maximum(p_sd * 1e-10, 1e-300)
@@ -2227,25 +2353,34 @@ class _UnifiedProfileSource:
         self.chunk_size = max(1, int(chunk_size))
         self.rb = max(1, min(self.chunk_size, max(256, min(2048, (8 * 1024 * 1024) // max(self.g, 1)))))
         self.batch_harm = _stream_batch_harmonization(self.x_view, batch_ids, self.c_link, self.max_val, device, self.rb)
-        self.is_csr = (
+        self.has_csr = (
             self.x_view is not None
-            and getattr(self.x_view, "_csr_indptr", None) is not None
-            and self.batch_harm is None
+            and bool(getattr(self.x_view, "has_active_csr", getattr(self.x_view, "_csr_indptr", None) is not None))
         )
+        self.is_csr = self.has_csr and (self.batch_harm is None)
+        self.is_sparse_batch = (
+            self.has_csr
+            and (self.batch_harm is not None)
+            and (int(self.batch_harm[1].shape[0]) * self.g <= 4_000_000)
+        )
+        self.use_sparse = self.is_csr or self.is_sparse_batch
+        if self.is_sparse_batch:
+            b_codes, mu_b, scale_b, mu_g = self.batch_harm
+            self.n_b = int(mu_b.shape[0])
+            self.batch_cnt = np.bincount(b_codes, minlength=self.n_b).astype(np.float64)[:, None]
+            self.z0_bg = (-mu_b) * scale_b + mu_g
+        else:
+            self.n_b = 0
+            self.batch_cnt = None
+            self.z0_bg = None
         self._csc = None
 
     def to_csc(self):
         """Convert active CSR view to CSC once in O(nnz) for exact zero-copy per-gene order statistics."""
-        if not self.is_csr:
+        if not self.use_sparse:
             return None
         if self._csc is None:
-            from scipy import sparse as _sp
-            csr = _sp.csr_matrix(
-                (self.x_view._csr_data, self.x_view._csr_indices, self.x_view._csr_indptr),
-                shape=(self.n, self.g),
-                copy=False,
-            )
-            self._csc = csr.tocsc()
+            self._csc = self.x_view.build_active_csc()
         return self._csc
 
     def clear_csc(self):
@@ -2291,16 +2426,12 @@ class _UnifiedProfileSource:
         m = i1 - i0
         if self.is_csr:
             t = int(tf_np.size)
-            indptr = self.x_view._csr_indptr
-            indices = self.x_view._csr_indices
-            data = self.x_view._csr_data
-            p0, p1 = int(indptr[i0]), int(indptr[i1])
+            ip_b, c_sl, d_sl = self.x_view.csr_row_slice(i0, i1)
             tf_out = np.zeros((m, t), dtype=np.float64)
             depth = np.ones((m, 1), dtype=np.float64)
-            if p1 > p0:
-                vals = _link_1d_np(data[p0:p1], self.c_link, self.max_val)
+            if d_sl.size > 0:
+                vals = _link_1d_np(d_sl, self.c_link, self.max_val)
                 ab = np.abs(vals)
-                ip_b = indptr[i0 : i1 + 1] - p0
                 rl = np.diff(ip_b)
                 nonempty = rl > 0
                 if np.any(nonempty):
@@ -2308,12 +2439,37 @@ class _UnifiedProfileSource:
                     depth[nonempty, 0] = np.where(r_sum > 0.0, r_sum, 1.0)
                 cmap = np.full(self.g, -1, dtype=np.int32)
                 cmap[tf_np] = np.arange(t, dtype=np.int32)
-                mc = cmap[indices[p0:p1]]
+                mc = cmap[c_sl]
                 keep = mc >= 0
                 if np.any(keep):
                     r_ids = np.repeat(np.arange(m, dtype=np.int64), rl)[keep]
                     tf_out[r_ids, mc[keep]] += vals[keep]
             return tf_out, depth
+        if self.is_sparse_batch:
+            t = int(tf_np.size)
+            b_codes, mu_b, scale_b, mu_g = self.batch_harm
+            cb = b_codes[i0:i1]
+            z0_abs_sum = np.abs(self.z0_bg).sum(axis=1)
+            r_sum = z0_abs_sum[cb].copy()
+            tf_out = self.z0_bg[cb][:, tf_np].copy()
+            ip_b, c_sl, d_sl = self.x_view.csr_row_slice(i0, i1)
+            if d_sl.size > 0:
+                raw_v = _link_1d_np(d_sl, self.c_link, self.max_val)
+                nz = raw_v != 0.0
+                if np.any(nz):
+                    rl = np.diff(ip_b)
+                    rn = np.repeat(np.arange(m, dtype=np.int64), rl)[nz]
+                    cn = c_sl[nz].astype(np.int64, copy=False)
+                    bn = cb[rn]
+                    vn = (raw_v[nz] - mu_b[bn, cn]) * scale_b[bn, cn] + mu_g[0, cn]
+                    np.add.at(r_sum, rn, np.abs(vn) - np.abs(self.z0_bg[bn, cn]))
+                    cmap = np.full(self.g, -1, dtype=np.int32)
+                    cmap[tf_np] = np.arange(t, dtype=np.int32)
+                    mc = cmap[cn]
+                    keep = mc >= 0
+                    if np.any(keep):
+                        tf_out[rn[keep], mc[keep]] = vn[keep]
+            return tf_out, np.where(r_sum > 0.0, r_sum, 1.0)[:, None]
         pr = self.row_block_np(i0, i1)
         r_sum = np.abs(pr).sum(axis=1, keepdims=True)
         return np.ascontiguousarray(pr[:, tf_np]), np.where(r_sum > 0.0, r_sum, 1.0)
@@ -2430,6 +2586,7 @@ def _build_vdw_rep(
         K_x[j] = s[pos]
         K_z[j] = z_s[pos] - mu_j
 
+    z0_c_bg = None
     if src.is_csr:
         csc = src.to_csc()
         c_ptr, c_dat = csc.indptr, csc.data
@@ -2438,13 +2595,115 @@ def _build_vdw_rep(
                 p0, p1 = int(c_ptr[j]), int(c_ptr[j + 1])
                 if p1 > p0:
                     _fit_col_knots(j, _link_1d_np(c_dat[p0:p1], src.c_link, src.max_val))
-        w_b = min(torch.active_threads(), max(1, g // 64)) if device is CPU else 1
+        host_ops = ops_for(CPU)
+        w_b = min(host_ops.active_threads(), max(1, g // 64))
         ge = np.linspace(0, g, w_b + 1, dtype=np.int64)
         bands = [(int(ge[k]), int(ge[k + 1])) for k in range(w_b) if ge[k] < ge[k + 1]]
         if w_b > 1:
-            torch.parallel_columns(_csc_band, bands)
+            host_ops.parallel_columns(_csc_band, bands)
         else:
             _csc_band((0, g))
+        if profile_src is None:
+            src.clear_csc()
+    elif src.is_sparse_batch:
+        from scipy import special as _sp_spec
+        csc = src.to_csc()
+        c_ptr, c_idx_c, c_dat = csc.indptr, csc.indices, csc.data
+        b_codes, mu_b, scale_b, mu_g = src.batch_harm
+        n_b = src.n_b
+        cnt_b_1d = src.batch_cnt[:, 0]
+        z0_bg = src.z0_bg
+        z0_c_bg = np.zeros((n_b, g), dtype=np.float64)
+        n_p1 = float(n + 1)
+
+        def _fit_col_knots_batch(j: int, rows_j: np.ndarray, raw_j: np.ndarray):
+            v_l = _link_1d_np(raw_j, src.c_link, src.max_val)
+            nz = v_l != 0.0
+            if np.any(nz):
+                rn = rows_j[nz]
+                bn = b_codes[rn]
+                vn = (v_l[nz] - mu_b[bn, j]) * scale_b[bn, j] + mu_g[0, j]
+                nz_b = np.bincount(bn, minlength=n_b).astype(np.float64)
+                u_nz, c_nz = np.unique(vn, return_counts=True)
+                c_nz = c_nz.astype(np.float64)
+            else:
+                nz_b = np.zeros(n_b, dtype=np.float64)
+                u_nz = np.empty(0, dtype=np.float64)
+                c_nz = np.empty(0, dtype=np.float64)
+            w0 = cnt_b_1d - nz_b
+            pos_b = w0 > 0.0
+            z0_j = z0_bg[:, j]
+            if np.any(pos_b):
+                all_v = np.concatenate((u_nz, z0_j[pos_b])) if u_nz.size > 0 else z0_j[pos_b].copy()
+                all_w = np.concatenate((c_nz, w0[pos_b])) if u_nz.size > 0 else w0[pos_b].copy()
+            else:
+                all_v, all_w = u_nz, c_nz
+            if all_v.size == 0:
+                return
+            ord_v = np.argsort(all_v, kind="mergesort")
+            sv = all_v[ord_v]
+            sw = all_w[ord_v]
+            if sv.size > 1:
+                change = np.empty(sv.size, dtype=np.bool_)
+                change[0] = True
+                change[1:] = sv[1:] != sv[:-1]
+                starts = np.flatnonzero(change)
+                u_all = sv[starts]
+                w_all = np.add.reduceat(sw, starts)
+            else:
+                u_all, w_all = sv, sw
+            cum = np.cumsum(w_all)
+            lo_r = cum - w_all
+            mid_u = lo_r + 0.5 * (w_all - 1.0) + 1.0
+            z_u = math.sqrt(2.0) * _sp_spec.erfinv(2.0 * np.clip(mid_u / n_p1, 1e-6, 1.0 - 1e-6) - 1.0)
+            mu_j = float(np.dot(w_all, z_u)) / float(n)
+            var_j = float(np.dot(w_all, (z_u - mu_j) ** 2))
+            nrm_j = math.sqrt(max(var_j, 0.0))
+            mu_arr[j] = mu_j
+            nrm_arr[j] = nrm_j
+            if nrm_j <= 1e-10:
+                return
+            if np.any(pos_b):
+                idx_z0 = np.searchsorted(u_all, z0_j[pos_b])
+                z0_c_bg[pos_b, j] = z_u[idx_z0] - mu_j
+            idx_zero_h = int(np.searchsorted(u_all, 0.0))
+            if idx_zero_h < u_all.size and u_all[idx_zero_h] == 0.0:
+                z0_arr[j] = float(z_u[idx_zero_h])
+            # Match dense _fit_col_knots knot placement exactly: exclude exact 0.0, split negative/positive into K_half each!
+            nz_u = u_all != 0.0
+            u_nz_f = u_all[nz_u]
+            w_nz_f = w_all[nz_u]
+            z_nz_f = z_u[nz_u]
+            if u_nz_f.size == 0:
+                return
+            cum_nz = np.cumsum(w_nz_f)
+            m_tot = int(round(float(cum_nz[-1])))
+            n_neg_u = int(np.searchsorted(u_nz_f, 0.0, side="left"))
+            n_neg_w = int(round(float(cum_nz[n_neg_u - 1]))) if n_neg_u > 0 else 0
+            n_pos_w = m_tot - n_neg_w
+            if n_neg_w > 0 and n_pos_w > 0:
+                p_neg = np.linspace(0, n_neg_w - 1, K_half).astype(np.int64)
+                p_pos = n_neg_w + np.linspace(0, n_pos_w - 1, K_half).astype(np.int64)
+                pos_r = np.concatenate((p_neg, p_pos))
+            else:
+                pos_r = np.linspace(0, max(m_tot - 1, 0), K_q).astype(np.int64)
+            ki = np.minimum(np.searchsorted(cum_nz, pos_r.astype(np.float64) + 1.0, side="left"), u_nz_f.size - 1)
+            K_x[j] = u_nz_f[ki]
+            K_z[j] = z_nz_f[ki] - mu_j
+
+        def _csc_band_b(band):
+            for j in range(band[0], band[1]):
+                p0, p1 = int(c_ptr[j]), int(c_ptr[j + 1])
+                _fit_col_knots_batch(j, c_idx_c[p0:p1], c_dat[p0:p1])
+
+        host_ops = ops_for(CPU)
+        w_b = min(host_ops.active_threads(), max(1, g // 64))
+        ge = np.linspace(0, g, w_b + 1, dtype=np.int64)
+        bands = [(int(ge[k]), int(ge[k + 1])) for k in range(w_b) if ge[k] < ge[k + 1]]
+        if w_b > 1:
+            host_ops.parallel_columns(_csc_band_b, bands)
+        else:
+            _csc_band_b((0, g))
         if profile_src is None:
             src.clear_csc()
     else:
@@ -2455,16 +2714,19 @@ def _build_vdw_rep(
             def _dense_cols(rng_j):
                 for loc in range(rng_j[0], rng_j[1]):
                     _fit_col_knots(j0 + loc, strip[:, loc])
-            w_b = min(torch.active_threads(), max(1, (j1 - j0) // 16)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_b = min(host_ops.active_threads(), max(1, (j1 - j0) // 16))
             if w_b > 1:
                 le = np.linspace(0, j1 - j0, w_b + 1, dtype=np.int64)
-                torch.parallel_columns(_dense_cols, [(int(le[k]), int(le[k + 1])) for k in range(w_b) if le[k] < le[k + 1]])
+                host_ops.parallel_columns(_dense_cols, [(int(le[k]), int(le[k + 1])) for k in range(w_b) if le[k] < le[k + 1]])
             else:
                 _dense_cols((0, j1 - j0))
             del strip
 
     ac_np = (nrm_arr > 1e-10) & sc_np
     z0_c = np.where(ac_np, z0_arr - mu_arr, 0.0)
+    if z0_c_bg is not None:
+        z0_c_bg[:, ~ac_np] = 0.0
     K_z[~ac_np] = 0.0
 
     def _interp_2d_vec(vn: np.ndarray, cn: np.ndarray) -> np.ndarray:
@@ -2482,38 +2744,62 @@ def _build_vdw_rep(
         frac = np.where(dx > 0.0, np.clip((vn - x0) / np.where(dx > 0.0, dx, 1.0), 0.0, 1.0), 0.0)
         return z0 + frac * (z1 - z0)
 
-    # Pass 2: stream row panels into device-native _GramBuf (0 per-tile GPU->CPU copies!), then exact rank-1 centering & unit-norm scaling!
-    p_rows = max(1, min(src.chunk_size, max(src.rb, min(2048, (32 * 1024 * 1024) // max(g, 1))))) if device is CPU else src.rb
-    gb_vdw = _GramBuf(g, device)
-    sum_z = np.zeros(g, dtype=np.float64)
-    panel = np.empty((min(n, p_rows), g), dtype=np.float64)
-    for i0 in range(0, n, p_rows):
-        i1 = min(n, i0 + p_rows)
+    def _fill_vdw_panel(i0: int, i1: int, zb: np.ndarray) -> None:
         m_b = i1 - i0
-        zb = panel[:m_b]
         if src.is_csr:
-            indptr = src.x_view._csr_indptr
-            c_idx = src.x_view._csr_indices
-            c_dat = src.x_view._csr_data
-            w_u = min(torch.active_threads(), max(1, (m_b * g) // 262_144)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, (m_b * g) // 262_144))
             st_r = max(1, (m_b + w_u - 1) // w_u)
             def _map_csr(sl):
                 r0_l, r1_l = sl.start, sl.stop
                 dst = zb[r0_l:r1_l]
                 dst[:] = z0_c[None, :]
-                p0, p1 = int(indptr[i0 + r0_l]), int(indptr[i0 + r1_l])
-                if p1 > p0:
-                    rl_s = np.diff(indptr[i0 + r0_l : i0 + r1_l + 1] - p0)
-                    vals = _link_1d_np(c_dat[p0:p1], src.c_link, src.max_val)
+                ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0 + r0_l, i0 + r1_l)
+                if d_sl.size > 0:
+                    rl_s = np.diff(ip_rel)
+                    vals = _link_1d_np(d_sl, src.c_link, src.max_val)
                     nz = vals != 0.0
                     if np.any(nz):
-                        cn = c_idx[p0:p1][nz]
+                        cn = c_sl[nz]
                         rn = np.repeat(np.arange(r1_l - r0_l, dtype=np.int64), rl_s)[nz]
                         dst[rn, cn] = _interp_2d_vec(vals[nz], cn)
             if w_u > 1:
-                torch.parallel_columns(_map_csr, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
+                host_ops.parallel_columns(_map_csr, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
             else:
                 _map_csr(slice(0, m_b))
+        elif src.is_sparse_batch:
+            b_codes, mu_b, scale_b, mu_g = src.batch_harm
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, (m_b * g) // 262_144))
+            st_r = max(1, (m_b + w_u - 1) // w_u)
+            def _map_csr_b(sl):
+                r0_l, r1_l = sl.start, sl.stop
+                dst = zb[r0_l:r1_l]
+                cb = b_codes[i0 + r0_l : i0 + r1_l]
+                dst[:] = z0_c_bg[cb]
+                ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0 + r0_l, i0 + r1_l)
+                if d_sl.size > 0:
+                    rl_s = np.diff(ip_rel)
+                    raw_v = _link_1d_np(d_sl, src.c_link, src.max_val)
+                    nz = raw_v != 0.0
+                    if np.any(nz):
+                        cn = c_sl[nz]
+                        rn = np.repeat(np.arange(r1_l - r0_l, dtype=np.int64), rl_s)[nz]
+                        bn = cb[rn]
+                        vn = (raw_v[nz] - mu_b[bn, cn]) * scale_b[bn, cn] + mu_g[0, cn]
+                        vn_nz = vn != 0.0
+                        if np.all(vn_nz):
+                            dst[rn, cn] = _interp_2d_vec(vn, cn)
+                        else:
+                            mapped = np.empty(vn.size, dtype=np.float64)
+                            mapped[~vn_nz] = z0_c[cn[~vn_nz]]
+                            if np.any(vn_nz):
+                                mapped[vn_nz] = _interp_2d_vec(vn[vn_nz], cn[vn_nz])
+                            dst[rn, cn] = mapped
+            if w_u > 1:
+                host_ops.parallel_columns(_map_csr_b, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
+            else:
+                _map_csr_b(slice(0, m_b))
         else:
             blk = src.row_block_np(i0, i1)
             def _map_dense(band):
@@ -2528,13 +2814,49 @@ def _build_vdw_rep(
                         if np.any(nz):
                             out_c[nz] = np.interp(col[nz], K_x[j], K_z[j])
                         zb[:, j] = out_c
-            w_u = min(torch.active_threads(), max(1, g // 64)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, g // 64))
             if w_u > 1:
                 ge = np.linspace(0, g, w_u + 1, dtype=np.int64)
-                torch.parallel_columns(_map_dense, [(int(ge[k]), int(ge[k + 1])) for k in range(w_u) if ge[k] < ge[k + 1]])
+                host_ops.parallel_columns(_map_dense, [(int(ge[k]), int(ge[k + 1])) for k in range(w_u) if ge[k] < ge[k + 1]])
             else:
                 _map_dense((0, g))
             del blk
+
+    p_rows = max(1, min(src.chunk_size, max(src.rb, min(2048, (32 * 1024 * 1024) // max(g, 1))))) if device is CPU else src.rb
+    if g > n:
+        # Always keep dual factor (N x G) whenever G > N — never allocate a larger G x G float64 Gram!
+        Z_vdw = np.empty((n, g), dtype=np.float64)
+        sum_z = np.zeros(g, dtype=np.float64)
+        for i0 in range(0, n, p_rows):
+            i1 = min(n, i0 + p_rows)
+            zb = Z_vdw[i0:i1]
+            _fill_vdw_panel(i0, i1, zb)
+            sum_z += zb.sum(axis=0)
+        mu_res = sum_z / float(n)
+        d_g = np.zeros(g, dtype=np.float64)
+        for i0 in range(0, n, p_rows):
+            i1 = min(n, i0 + p_rows)
+            zb = Z_vdw[i0:i1]
+            zb -= mu_res[None, :]
+            d_g += np.einsum("ij,ij->j", zb, zb)
+        ac_np = (d_g > 1e-20) & sc_np
+        inv_d = np.where(ac_np, 1.0 / np.sqrt(np.maximum(d_g, 1e-20)), 0.0)
+        for i0 in range(0, n, p_rows):
+            i1 = min(n, i0 + p_rows)
+            Z_vdw[i0:i1] *= inv_d[None, :]
+        store_dev = _dual_store_device(device, n, g)
+        z_t = torch.as_tensor(Z_vdw, dtype=torch.float64, device=store_dev)
+        return ("dual_factor", z_t), torch.as_tensor(ac_np, dtype=torch.bool, device=device), n
+
+    # Pass 2 (N >= G): stream row panels into device-native _GramBuf, then exact rank-1 centering & unit-norm scaling!
+    gb_vdw = _GramBuf(g, device)
+    sum_z = np.zeros(g, dtype=np.float64)
+    panel = np.empty((min(n, p_rows), g), dtype=np.float64)
+    for i0 in range(0, n, p_rows):
+        i1 = min(n, i0 + p_rows)
+        zb = panel[: i1 - i0]
+        _fill_vdw_panel(i0, i1, zb)
         sum_z += zb.sum(axis=0)
         gb_vdw.add_np(zb)
     del panel
@@ -2691,13 +3013,197 @@ def _unclosed_boxcox_and_knockout(
                         vy = np.maximum((np.bincount(cols, weights=dy * dy, minlength=bw) + n_z_c * (my * my)) / n_f, 1e-24)
                         ll_grid[li, b0:b1] = np.where(act_c, -0.5 * n_f * np.log(vy) + n_f * (lf - 1.0) * mlx, 0.0)
 
-        w_b = min(torch.active_threads(), max(1, g // 64)) if device is CPU else 1
+        host_ops = ops_for(CPU)
+        w_b = min(host_ops.active_threads(), max(1, g // 64))
         ge = np.linspace(0, g, w_b + 1, dtype=np.int64)
         bands = [(int(ge[k]), int(ge[k + 1])) for k in range(w_b) if ge[k] < ge[k + 1]]
         if w_b > 1:
-            torch.parallel_columns(_csc_batch_ll, bands)
+            host_ops.parallel_columns(_csc_batch_ll, bands)
         else:
             _csc_batch_ll((0, g))
+        if profile_src is None:
+            src.clear_csc()
+    elif src.is_sparse_batch:
+        csc = src.to_csc()
+        c_ptr, c_idx_c, c_dat = csc.indptr, csc.indices, csc.data
+        b_codes, mu_b, scale_b, mu_g = src.batch_harm
+        n_b = src.n_b
+        cnt_b = src.batch_cnt
+        z0_bg = src.z0_bg
+        dl = float(l_grid_np[1] - l_grid_np[0])
+        k_lo = (n - 1) // 2
+
+        def _csc_batch_ll_b(band):
+            g0, g1 = band
+            for b0 in range(g0, g1, 64):
+                b1 = min(g1, b0 + 64)
+                bw = b1 - b0
+                p0, p1 = int(c_ptr[b0]), int(c_ptr[b1])
+                z0_s = z0_bg[:, b0:b1]
+                ab0_s = np.abs(z0_s)
+                if p1 > p0:
+                    lens = np.diff(c_ptr[b0 : b1 + 1]).astype(np.int64)
+                    raw_v = _link_1d_np(c_dat[p0:p1], src.c_link, src.max_val)
+                    cols_all = np.repeat(np.arange(bw, dtype=np.int64), lens)
+                    rows_all = c_idx_c[p0:p1]
+                    nz = raw_v != 0.0
+                else:
+                    lens = np.zeros(bw, dtype=np.int64)
+                    raw_v = np.empty(0, dtype=np.float64)
+                    cols_all = np.empty(0, dtype=np.int64)
+                    rows_all = np.empty(0, dtype=np.int64)
+                    nz = np.empty(0, dtype=np.bool_)
+                if np.any(nz):
+                    rows_n = rows_all[nz]
+                    cols = cols_all[nz]
+                    bn = b_codes[rows_n]
+                    vals = (raw_v[nz] - mu_b[bn, b0 + cols]) * scale_b[bn, b0 + cols] + mu_g[0, b0 + cols]
+                    ab = np.abs(vals)
+                    nz_bc = np.bincount(bn * bw + cols, minlength=n_b * bw).reshape(n_b, bw).astype(np.float64)
+                    tot_nz = np.bincount(cols, weights=vals, minlength=bw)
+                    abs_nz = np.bincount(cols, weights=ab, minlength=bw)
+                    top_c = np.full(bw, 1e-300, dtype=np.float64)
+                    np.maximum.at(top_c, cols, ab)
+                else:
+                    cols = np.empty(0, dtype=np.int64)
+                    vals = np.empty(0, dtype=np.float64)
+                    ab = np.empty(0, dtype=np.float64)
+                    nz_bc = np.zeros((n_b, bw), dtype=np.float64)
+                    tot_nz = np.zeros(bw, dtype=np.float64)
+                    abs_nz = np.zeros(bw, dtype=np.float64)
+                    top_c = np.full(bw, 1e-300, dtype=np.float64)
+                w0 = cnt_b - nz_bc
+                top_z0 = np.where(w0 > 0.0, ab0_s, 0.0).max(axis=0)
+                top_c = np.maximum(top_c, top_z0)
+                tot_c = tot_nz + (w0 * z0_s).sum(axis=0)
+                abs_c = abs_nz + (w0 * ab0_s).sum(axis=0)
+                mu_c = tot_c / n_f
+                var_z0 = (w0 * ((z0_s - mu_c[None, :]) ** 2)).sum(axis=0)
+                if vals.size > 0:
+                    dv = vals - mu_c[cols]
+                    var_c = (np.bincount(cols, weights=dv * dv, minlength=bw) + var_z0) / n_f
+                else:
+                    var_c = var_z0 / n_f
+                act_c = np.sqrt(np.maximum(var_c, 0.0)) > (1e-10 * top_c)
+                coh_c = np.abs(tot_c) / np.maximum(abs_c, 1e-12 * top_c * n_f)
+                uw_c = coh_c ** 4
+                pl_c = np.where(tot_c < 0.0, -1.0, 1.0)
+                # Exact weighted lower median of |x| at 0-based order statistic k_lo in O(m_nz) (zero argsort!)
+                med_c = np.zeros(bw, dtype=np.float64)
+                nz_col_cnt = np.bincount(cols, minlength=bw) if vals.size > 0 else np.zeros(bw, dtype=np.int64)
+                ofs_nz = 0
+                for loc in range(bw):
+                    c_n = int(nz_col_cnt[loc])
+                    sub_ab = ab[ofs_nz : ofs_nz + c_n] if c_n > 0 else None
+                    ofs_nz += c_n
+                    w0_j = w0[:, loc]
+                    pos_m = w0_j > 0.0
+                    if not np.any(pos_m):
+                        if c_n > 0:
+                            med_c[loc] = float(np.partition(sub_ab, k_lo)[k_lo])
+                        continue
+                    a0 = ab0_s[pos_m, loc]
+                    w0p = w0_j[pos_m]
+                    o0 = np.argsort(a0)
+                    a0 = a0[o0]; w0p = w0p[o0]
+                    if c_n == 0:
+                        idx_m = int(np.searchsorted(np.cumsum(w0p), float(k_lo + 1), side="left"))
+                        med_c[loc] = float(a0[min(idx_m, a0.size - 1)])
+                        continue
+                    cum_w0 = 0
+                    found = False
+                    for bi in range(a0.size):
+                        ak = float(a0[bi])
+                        wk = int(round(float(w0p[bi])))
+                        n_lt = int(np.count_nonzero(sub_ab < ak))
+                        if k_lo < n_lt + cum_w0:
+                            k_in = k_lo - cum_w0
+                            med_c[loc] = float(np.partition(sub_ab, k_in)[k_in])
+                            found = True
+                            break
+                        if k_lo < n_lt + cum_w0 + wk:
+                            med_c[loc] = ak
+                            found = True
+                            break
+                        cum_w0 += wk
+                    if not found:
+                        k_in = k_lo - cum_w0
+                        med_c[loc] = float(np.partition(sub_ab, k_in)[k_in])
+                qs_c = np.maximum(med_c, 1e-8 * top_c)
+                dlt_c = 1e-3 * uw_c + (1.0 - uw_c)
+                l0_c = np.log(dlt_c / (1.0 + dlt_c))
+                u_w_np[b0:b1] = uw_c; pol_np[b0:b1] = pl_c; q_sc_np[b0:b1] = qs_c
+                act_np[b0:b1] = act_c; delta_np[b0:b1] = dlt_c; lx0_np[b0:b1] = l0_c
+                if not np.any(act_c):
+                    continue
+                lx0 = np.log((ab0_s / qs_c[None, :] + dlt_c[None, :]) / (1.0 + dlt_c[None, :]))
+                sgn0 = np.sign(z0_s)
+                if vals.size > 0:
+                    lx = np.log((ab / qs_c[cols] + dlt_c[cols]) / (1.0 + dlt_c[cols]))
+                    sgn = np.sign(vals)
+                    mlx = (np.bincount(cols, weights=lx, minlength=bw) + (w0 * lx0).sum(axis=0)) / n_f
+                    max_lx = max(float(np.abs(lx).max()), float(np.abs(lx0).max()))
+                else:
+                    lx = np.empty(0, dtype=np.float64)
+                    sgn = np.empty(0, dtype=np.float64)
+                    mlx = (w0 * lx0).sum(axis=0) / n_f
+                    max_lx = float(np.abs(lx0).max())
+                safe_r = max_lx <= 43.0 and float(np.abs(l0_c).max()) <= 43.0
+                if safe_r:
+                    cur = np.exp(l_grid_np[0] * lx) if vals.size > 0 else np.empty(0, dtype=np.float64)
+                    stp = np.exp(dl * lx) if vals.size > 0 else np.empty(0, dtype=np.float64)
+                    cur_z = np.exp(l_grid_np[0] * lx0)
+                    stp_z = np.exp(dl * lx0)
+                    cur0 = np.exp(l_grid_np[0] * l0_c)
+                    stp0 = np.exp(dl * l0_c)
+                    for li, lf in enumerate(l_grid_np):
+                        y0 = (lx0 - l0_c[None, :]) * sgn0 if abs(lf) < 1e-6 else ((cur_z - cur0[None, :]) / lf) * sgn0
+                        if vals.size > 0:
+                            y = (lx - l0_c[cols]) * sgn if abs(lf) < 1e-6 else ((cur - cur0[cols]) / lf) * sgn
+                            my = (np.bincount(cols, weights=y, minlength=bw) + (w0 * y0).sum(axis=0)) / n_f
+                            dy = y - my[cols]
+                            vy_nz = np.bincount(cols, weights=dy * dy, minlength=bw)
+                        else:
+                            my = (w0 * y0).sum(axis=0) / n_f
+                            vy_nz = np.zeros(bw, dtype=np.float64)
+                        dy0 = y0 - my[None, :]
+                        vy = np.maximum((vy_nz + (w0 * (dy0 * dy0)).sum(axis=0)) / n_f, 1e-24)
+                        ll_grid[li, b0:b1] = np.where(act_c, -0.5 * n_f * np.log(vy) + n_f * (lf - 1.0) * mlx, 0.0)
+                        if vals.size > 0:
+                            cur *= stp
+                        cur_z *= stp_z; cur0 *= stp0
+                else:
+                    for li, lf in enumerate(l_grid_np):
+                        e_l0 = np.exp(np.clip(lf * l0_c, -65.0, 65.0))
+                        y0 = (
+                            (lx0 - l0_c[None, :]) * sgn0
+                            if abs(lf) < 1e-6
+                            else ((np.exp(np.clip(lf * lx0, -65.0, 65.0)) - e_l0[None, :]) / lf) * sgn0
+                        )
+                        if vals.size > 0:
+                            y = (
+                                (lx - l0_c[cols]) * sgn
+                                if abs(lf) < 1e-6
+                                else ((np.exp(np.clip(lf * lx, -65.0, 65.0)) - e_l0[cols]) / lf) * sgn
+                            )
+                            my = (np.bincount(cols, weights=y, minlength=bw) + (w0 * y0).sum(axis=0)) / n_f
+                            dy = y - my[cols]
+                            vy_nz = np.bincount(cols, weights=dy * dy, minlength=bw)
+                        else:
+                            my = (w0 * y0).sum(axis=0) / n_f
+                            vy_nz = np.zeros(bw, dtype=np.float64)
+                        dy0 = y0 - my[None, :]
+                        vy = np.maximum((vy_nz + (w0 * (dy0 * dy0)).sum(axis=0)) / n_f, 1e-24)
+                        ll_grid[li, b0:b1] = np.where(act_c, -0.5 * n_f * np.log(vy) + n_f * (lf - 1.0) * mlx, 0.0)
+
+        host_ops = ops_for(CPU)
+        w_b = min(host_ops.active_threads(), max(1, g // 64))
+        ge = np.linspace(0, g, w_b + 1, dtype=np.int64)
+        bands = [(int(ge[k]), int(ge[k + 1])) for k in range(w_b) if ge[k] < ge[k + 1]]
+        if w_b > 1:
+            host_ops.parallel_columns(_csc_batch_ll_b, bands)
+        else:
+            _csc_batch_ll_b((0, g))
         if profile_src is None:
             src.clear_csc()
     else:
@@ -2754,10 +3260,11 @@ def _unclosed_boxcox_and_knockout(
                         yc = y - y.mean(axis=0, keepdims=True)
                         vy = np.maximum(np.einsum("ij,ij->j", yc, yc) / n_f, 1e-24)
                         ll_grid[li, g_lo:g_hi] = np.where(act_s, -0.5 * n_f * np.log(vy) + n_f * (lf - 1.0) * mlx, 0.0)
-            w_b = min(torch.active_threads(), max(1, (j1 - j0) // 64)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_b = min(host_ops.active_threads(), max(1, (j1 - j0) // 64))
             if w_b > 1:
                 le = np.linspace(0, j1 - j0, w_b + 1, dtype=np.int64)
-                torch.parallel_columns(_dense_block_ll, [(int(le[k]), int(le[k + 1])) for k in range(w_b) if le[k] < le[k + 1]])
+                host_ops.parallel_columns(_dense_block_ll, [(int(le[k]), int(le[k + 1])) for k in range(w_b) if le[k] < le[k + 1]])
             else:
                 _dense_block_ll((0, j1 - j0))
             del strip
@@ -2821,41 +3328,142 @@ def _unclosed_boxcox_and_knockout(
     mu_bc = np.zeros(g, dtype=np.float64)
     mu_hl = np.zeros(g, dtype=np.float64)
     n_zero_c = np.zeros(g, dtype=np.int64)
+    bc_zero_bg = None
+    hl_zero_bg = None
     if src.is_csr:
-        c_idx, c_dat = src.x_view._csr_indices, src.x_view._csr_data
-        nnz = int(c_dat.size)
-        p_step = max(262_144, (nnz + 63) // 64) if nnz else 1
-        sl_nnz = [slice(p0, min(nnz, p0 + p_step)) for p0 in range(0, nnz, p_step)]
-        def _p2_mu(sl):
-            v = _link_1d_np(c_dat[sl], src.c_link, src.max_val)
-            nz = v != 0.0
+        if getattr(src.x_view, "_csr_indptr", None) is not None:
+            c_idx, c_dat = src.x_view._csr_indices, src.x_view._csr_data
+            nnz = int(c_dat.size)
+            p_step = max(262_144, (nnz + 63) // 64) if nnz else 1
+            sl_nnz = [slice(p0, min(nnz, p0 + p_step)) for p0 in range(0, nnz, p_step)]
+            def _p2_mu(sl):
+                v = _link_1d_np(c_dat[sl], src.c_link, src.max_val)
+                nz = v != 0.0
+                if not np.any(nz):
+                    return None
+                vn, cn = v[nz], c_idx[sl][nz]
+                return (
+                    np.bincount(cn, weights=_eval_bc_nz(vn, cn), minlength=g),
+                    np.bincount(cn, weights=_eval_hl_nz(vn, cn), minlength=g),
+                    np.bincount(cn, minlength=g),
+                )
+            nz_cnt = np.zeros(g, dtype=np.int64)
+            host_p2u = ops_for(CPU)
+            for part in (host_p2u.parallel_columns(_p2_mu, sl_nnz) if len(sl_nnz) > 1 else [_p2_mu(s) for s in sl_nnz]):
+                if part is not None:
+                    mu_bc += part[0]; mu_hl += part[1]; nz_cnt += part[2]
+            n_zero_c = n - nz_cnt
+            mu_hl += n_zero_c.astype(np.float64) * hl_zero_raw
+            mu_bc /= n_f
+            mu_hl /= n_f
+            var_bc = n_zero_c.astype(np.float64) * (mu_bc * mu_bc)
+            def _p2_sd(sl):
+                v = _link_1d_np(c_dat[sl], src.c_link, src.max_val)
+                nz = v != 0.0
+                if not np.any(nz):
+                    return None
+                vn, cn = v[nz], c_idx[sl][nz]
+                dy = _eval_bc_nz(vn, cn) - mu_bc[cn]
+                return np.bincount(cn, weights=dy * dy, minlength=g)
+            for part in (host_p2u.parallel_columns(_p2_sd, sl_nnz) if len(sl_nnz) > 1 else [_p2_sd(s) for s in sl_nnz]):
+                if part is not None:
+                    var_bc += part
+            sd_bc = np.maximum(np.sqrt(np.maximum(var_bc / n_f, 0.0)), 1e-12)
+        else:
+            rb_p2 = max(src.rb, 4096)
+            nz_cnt = np.zeros(g, dtype=np.int64)
+            for i0 in range(0, n, rb_p2):
+                i1 = min(n, i0 + rb_p2)
+                _, c_sl, d_sl = src.x_view.csr_row_slice(i0, i1)
+                if d_sl.size == 0:
+                    continue
+                v = _link_1d_np(d_sl, src.c_link, src.max_val)
+                nz = v != 0.0
+                if not np.any(nz):
+                    continue
+                vn, cn = v[nz], c_sl[nz]
+                mu_bc += np.bincount(cn, weights=_eval_bc_nz(vn, cn), minlength=g)
+                mu_hl += np.bincount(cn, weights=_eval_hl_nz(vn, cn), minlength=g)
+                nz_cnt += np.bincount(cn, minlength=g)
+            n_zero_c = n - nz_cnt
+            mu_hl += n_zero_c.astype(np.float64) * hl_zero_raw
+            mu_bc /= n_f
+            mu_hl /= n_f
+            var_bc = n_zero_c.astype(np.float64) * (mu_bc * mu_bc)
+            for i0 in range(0, n, rb_p2):
+                i1 = min(n, i0 + rb_p2)
+                _, c_sl, d_sl = src.x_view.csr_row_slice(i0, i1)
+                if d_sl.size == 0:
+                    continue
+                v = _link_1d_np(d_sl, src.c_link, src.max_val)
+                nz = v != 0.0
+                if not np.any(nz):
+                    continue
+                vn, cn = v[nz], c_sl[nz]
+                dy = _eval_bc_nz(vn, cn) - mu_bc[cn]
+                var_bc += np.bincount(cn, weights=dy * dy, minlength=g)
+            sd_bc = np.maximum(np.sqrt(np.maximum(var_bc / n_f, 0.0)), 1e-12)
+    elif src.is_sparse_batch:
+        b_codes, mu_b, scale_b, mu_g = src.batch_harm
+        n_b = src.n_b
+        z0_bg = src.z0_bg
+        ab0 = np.abs(z0_bg)
+        lx0_bg = np.log((ab0 * inv_q[None, :] + delta_np[None, :]) * inv_1pd[None, :])
+        yp0_bg = (np.exp(np.clip(lam_np[None, :] * lx0_bg, -65.0, 65.0)) - exp_l0[None, :]) / ld_np[None, :]
+        bc_zero_bg = np.copysign(np.where(lam_small[None, :], lx0_bg - lx0_np[None, :], yp0_bg), z0_bg)
+        hl_zero_bg = u_w_np[None, :] * (pol_np[None, :] * np.log(ab0 + 0.25 * q_sc_np[None, :])) + (1.0 - u_w_np[None, :]) * np.copysign(
+            np.log1p(ab0 * inv_q[None, :]), z0_bg
+        )
+        del ab0, lx0_bg, yp0_bg
+        nz_bg = np.zeros(n_b * g, dtype=np.int64)
+        rb_p2 = max(src.rb, 4096)
+        spans_p2 = [(i0, min(n, i0 + rb_p2)) for i0 in range(0, n, rb_p2)]
+        def _p2b_mu(sp_r):
+            i0, i1 = sp_r
+            ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0, i1)
+            if d_sl.size == 0:
+                return None
+            raw_v = _link_1d_np(d_sl, src.c_link, src.max_val)
+            nz = raw_v != 0.0
             if not np.any(nz):
                 return None
-            vn, cn = v[nz], c_idx[sl][nz]
+            rl = np.diff(ip_rel)
+            rn = np.repeat(np.arange(i1 - i0, dtype=np.int64), rl)[nz]
+            cn = c_sl[nz].astype(np.int64, copy=False)
+            bn = b_codes[i0 + rn]
+            vn = (raw_v[nz] - mu_b[bn, cn]) * scale_b[bn, cn] + mu_g[0, cn]
             return (
                 np.bincount(cn, weights=_eval_bc_nz(vn, cn), minlength=g),
                 np.bincount(cn, weights=_eval_hl_nz(vn, cn), minlength=g),
-                np.bincount(cn, minlength=g),
+                np.bincount(bn * g + cn, minlength=n_b * g),
             )
-        nz_cnt = np.zeros(g, dtype=np.int64)
-        for part in (torch.parallel_columns(_p2_mu, sl_nnz) if (device is CPU and len(sl_nnz) > 1) else [_p2_mu(s) for s in sl_nnz]):
+        host_p2 = ops_for(CPU)
+        p2m_res = host_p2.parallel_columns(_p2b_mu, spans_p2) if len(spans_p2) > 1 else [_p2b_mu(s) for s in spans_p2]
+        for part in p2m_res:
             if part is not None:
-                mu_bc += part[0]; mu_hl += part[1]; nz_cnt += part[2]
-        n_zero_c = n - nz_cnt
-        mu_hl += n_zero_c.astype(np.float64) * hl_zero_raw
-        mu_bc /= n_f
-        mu_hl /= n_f
-        # Exact centered variance of y_bc in O(nnz) (zero cancellation!)
-        var_bc = n_zero_c.astype(np.float64) * (mu_bc * mu_bc)
-        def _p2_sd(sl):
-            v = _link_1d_np(c_dat[sl], src.c_link, src.max_val)
-            nz = v != 0.0
+                mu_bc += part[0]; mu_hl += part[1]; nz_bg += part[2]
+        w0_bg = src.batch_cnt - nz_bg.reshape(n_b, g).astype(np.float64)
+        mu_bc = (mu_bc + (w0_bg * bc_zero_bg).sum(axis=0)) / n_f
+        mu_hl = (mu_hl + (w0_bg * hl_zero_bg).sum(axis=0)) / n_f
+        var_bc = (w0_bg * ((bc_zero_bg - mu_bc[None, :]) ** 2)).sum(axis=0)
+        def _p2b_sd(sp_r):
+            i0, i1 = sp_r
+            ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0, i1)
+            if d_sl.size == 0:
+                return None
+            raw_v = _link_1d_np(d_sl, src.c_link, src.max_val)
+            nz = raw_v != 0.0
             if not np.any(nz):
                 return None
-            vn, cn = v[nz], c_idx[sl][nz]
+            rl = np.diff(ip_rel)
+            rn = np.repeat(np.arange(i1 - i0, dtype=np.int64), rl)[nz]
+            cn = c_sl[nz].astype(np.int64, copy=False)
+            bn = b_codes[i0 + rn]
+            vn = (raw_v[nz] - mu_b[bn, cn]) * scale_b[bn, cn] + mu_g[0, cn]
             dy = _eval_bc_nz(vn, cn) - mu_bc[cn]
             return np.bincount(cn, weights=dy * dy, minlength=g)
-        for part in (torch.parallel_columns(_p2_sd, sl_nnz) if (device is CPU and len(sl_nnz) > 1) else [_p2_sd(s) for s in sl_nnz]):
+        p2s_res = host_p2.parallel_columns(_p2b_sd, spans_p2) if len(spans_p2) > 1 else [_p2b_sd(s) for s in spans_p2]
+        for part in p2s_res:
             if part is not None:
                 var_bc += part
         sd_bc = np.maximum(np.sqrt(np.maximum(var_bc / n_f, 0.0)), 1e-12)
@@ -2889,8 +3497,9 @@ def _unclosed_boxcox_and_knockout(
     inv_sd2_bc = inv_sd_bc * inv_sd_bc
     y_bc_zero = -mu_bc
     y_hl_zero = hl_zero_raw - mu_hl
+    y_bc_zero_bg = (bc_zero_bg - mu_bc[None, :]) if bc_zero_bg is not None else None
+    y_hl_zero_bg = (hl_zero_bg - mu_hl[None, :]) if hl_zero_bg is not None else None
     p_rows = max(1, min(src.chunk_size, max(src.rb, min(2048, (32 * 1024 * 1024) // max(g, 1))))) if device is CPU else src.rb
-    buf_tile = np.empty((min(n, p_rows), g), dtype=np.float64)
 
     def _fill_tile(i0: int, i1: int, out_buf: np.ndarray, kind: str):
         m_b = i1 - i0
@@ -2898,29 +3507,56 @@ def _unclosed_boxcox_and_knockout(
         mu_vec = mu_bc if kind == "bc" else mu_hl
         eval_fn = _eval_bc_nz if kind == "bc" else _eval_hl_nz
         if src.is_csr:
-            indptr, c_idx, c_dat = src.x_view._csr_indptr, src.x_view._csr_indices, src.x_view._csr_data
-            w_u = min(torch.active_threads(), max(1, (m_b * g) // 262_144)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, (m_b * g) // 262_144))
             st_r = max(1, (m_b + w_u - 1) // w_u)
             def _op_csr(sl):
                 r0_l, r1_l = sl.start, sl.stop
                 dst = out_buf[r0_l:r1_l]
                 dst[:] = z_vec[None, :]
-                p0, p1 = int(indptr[i0 + r0_l]), int(indptr[i0 + r1_l])
-                if p1 > p0:
-                    rl_s = np.diff(indptr[i0 + r0_l : i0 + r1_l + 1] - p0)
-                    v = _link_1d_np(c_dat[p0:p1], src.c_link, src.max_val)
+                ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0 + r0_l, i0 + r1_l)
+                if d_sl.size > 0:
+                    rl_s = np.diff(ip_rel)
+                    v = _link_1d_np(d_sl, src.c_link, src.max_val)
                     nz = v != 0.0
                     if np.any(nz):
-                        vn, cn = v[nz], c_idx[p0:p1][nz]
+                        vn, cn = v[nz], c_sl[nz]
                         rn = np.repeat(np.arange(r1_l - r0_l, dtype=np.int64), rl_s)[nz]
                         dst[rn, cn] = eval_fn(vn, cn) - mu_vec[cn]
             if w_u > 1:
-                torch.parallel_columns(_op_csr, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
+                host_ops.parallel_columns(_op_csr, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
             else:
                 _op_csr(slice(0, m_b))
+        elif src.is_sparse_batch:
+            b_codes, mu_b, scale_b, mu_g = src.batch_harm
+            z_bg = y_bc_zero_bg if kind == "bc" else y_hl_zero_bg
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, (m_b * g) // 262_144))
+            st_r = max(1, (m_b + w_u - 1) // w_u)
+            def _op_csr_b(sl):
+                r0_l, r1_l = sl.start, sl.stop
+                dst = out_buf[r0_l:r1_l]
+                cb = b_codes[i0 + r0_l : i0 + r1_l]
+                dst[:] = z_bg[cb]
+                ip_rel, c_sl, d_sl = src.x_view.csr_row_slice(i0 + r0_l, i0 + r1_l)
+                if d_sl.size > 0:
+                    rl_s = np.diff(ip_rel)
+                    raw_v = _link_1d_np(d_sl, src.c_link, src.max_val)
+                    nz = raw_v != 0.0
+                    if np.any(nz):
+                        cn = c_sl[nz]
+                        rn = np.repeat(np.arange(r1_l - r0_l, dtype=np.int64), rl_s)[nz]
+                        bn = cb[rn]
+                        vn = (raw_v[nz] - mu_b[bn, cn]) * scale_b[bn, cn] + mu_g[0, cn]
+                        dst[rn, cn] = eval_fn(vn, cn) - mu_vec[cn]
+            if w_u > 1:
+                host_ops.parallel_columns(_op_csr_b, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
+            else:
+                _op_csr_b(slice(0, m_b))
         else:
             blk = src.row_block_np(i0, i1)
-            w_u = min(torch.active_threads(), max(1, blk.size // 262_144)) if device is CPU else 1
+            host_ops = ops_for(CPU)
+            w_u = min(host_ops.active_threads(), max(1, blk.size // 262_144))
             st_r = max(1, (m_b + w_u - 1) // w_u)
             def _op_d(sl):
                 sub = blk[sl]
@@ -2936,28 +3572,30 @@ def _unclosed_boxcox_and_knockout(
                 y -= mu_vec[None, :]
                 out_buf[sl] = y
             if w_u > 1:
-                torch.parallel_columns(_op_d, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
+                host_ops.parallel_columns(_op_d, [slice(r, min(m_b, r + st_r)) for r in range(0, m_b, st_r)])
             else:
                 _op_d(slice(0, m_b))
             del blk
 
-    # Single unified Gram helper: handles BOTH N < G (dual_factor when <=128 MiB) AND N >= G (primal_gram) seamlessly!
-    use_dual_in_mem = (g > n) and ((n * g) <= 16_000_000)
+    # Always use dual_factor whenever G > N (CPU-hosted streaming on CUDA for large N*G; never allocates a larger G x G Gram!).
+    use_dual = g > n
+    store_dev = _dual_store_device(device, n, g) if use_dual else device
 
-    # Pass 3 (single Gram live): G_bc (or dual Z_bc) + exact P_Z (ko_dep) + exact row_norm2
+    # Pass 3 (single Gram or dual factor live): G_bc (or dual Z_bc) + exact P_Z (ko_dep) + exact row_norm2
     P_Z = np.zeros((t, g), dtype=np.float64)
     p_nrm2 = np.zeros(t, dtype=np.float64)
     row_norm2 = np.empty(n, dtype=np.float64)
     u_w_tf, pol_tf = u_w_np[tf_np], pol_np[tf_np]
     inv_bc_nrm = inv_sd_bc / math.sqrt(n_f)
 
-    if use_dual_in_mem:
+    if use_dual:
         Z_bc_full = np.empty((n, g), dtype=np.float64)
+        d_bc = np.zeros(g, dtype=np.float64)
         for i0 in range(0, n, p_rows):
             i1 = min(n, i0 + p_rows)
-            y_bc = buf_tile[: i1 - i0]
+            y_bc = Z_bc_full[i0:i1]
             _fill_tile(i0, i1, y_bc, "bc")
-            Z_bc_full[i0:i1] = y_bc * inv_bc_nrm[None, :]
+            d_bc += np.einsum("ij,ij->j", y_bc, y_bc)
             row_norm2[i0:i1] = (y_bc * y_bc) @ inv_sd2_bc
             ztf = y_bc[:, tf_np] * inv_sd_bc[None, tf_np]
             ztf_mag = ztf * pol_tf[None, :]
@@ -2965,12 +3603,14 @@ def _unclosed_boxcox_and_knockout(
             w_dep = np.maximum(z_dep / np.maximum(z_dep.sum(axis=1, keepdims=True), 1e-12) - 1.0 / float(max(t, 1)), 0.0)
             p_b = w_dep * ztf
             p_nrm2 += np.einsum("ij,ij->j", p_b, p_b)
-            P_Z += p_b.T @ Z_bc_full[i0:i1]
-        z_bc_t = torch.as_tensor(Z_bc_full, dtype=torch.float64, device=device)
-        ac_bc_t = z_bc_t.square().sum(dim=0) > 0
+            y_bc *= inv_bc_nrm[None, :]
+            P_Z += p_b.T @ y_bc
+        z_bc_t = torch.as_tensor(Z_bc_full, dtype=torch.float64, device=store_dev)
+        ac_bc_t = torch.as_tensor((d_bc > 0.0) & act_np, dtype=torch.bool, device=device)
         v_bc, pm_bc, pa_bc, ev_u, vec_u, isp_u, lw_u, pw_u = _view_rep(("dual_factor", z_bc_t), ac_bc_t)
         del Z_bc_full, z_bc_t
     else:
+        buf_tile = np.empty((min(n, p_rows), g), dtype=np.float64)
         gb_bc = _GramBuf(g, device)
         sum_bc_res = np.zeros(g, dtype=np.float64)
         for i0 in range(0, n, p_rows):
@@ -2998,23 +3638,31 @@ def _unclosed_boxcox_and_knockout(
         v_bc, pm_bc, pa_bc, ev_u, vec_u, isp_u, lw_u, pw_u = _view_rep(("primal_gram", G_bc_t), ac_bc_t)
         del G_bc_t
 
+    dual_wide = 0.25 * pa_bc + 0.25 * pm_bc
+    del pa_bc, pm_bc
+    bc_base = 0.25 * v_bc
+    del v_bc
     p_nrm = np.sqrt(p_nrm2)
     P_Z = np.where(p_nrm[:, None] > 1e-10, P_Z / np.maximum(p_nrm[:, None], 1e-10), 0.0)
     ko_dep = _ko_dep_from_pz(torch.as_tensor(P_Z, dtype=torch.float64, device=device), vec_u, lw_u, pw_u, g, valid, big_tg, device)
     del ev_u, vec_u, P_Z
 
-    # Pass 4 (single Gram live): exact median-shifted log view G_hl (or dual Z_hl) -> v_hl & wang_bc
-    if use_dual_in_mem:
+    # Pass 4 (single Gram or dual factor live): exact median-shifted log view G_hl (or dual Z_hl) -> v_hl & wang_bc
+    if use_dual:
         Z_hl_full = np.empty((n, g), dtype=np.float64)
+        d_hl = np.zeros(g, dtype=np.float64)
         for i0 in range(0, n, p_rows):
             i1 = min(n, i0 + p_rows)
-            y_hl = buf_tile[: i1 - i0]
+            y_hl = Z_hl_full[i0:i1]
             _fill_tile(i0, i1, y_hl, "hl")
-            Z_hl_full[i0:i1] = y_hl
-        nh = np.linalg.norm(Z_hl_full, axis=0)
+            d_hl += np.einsum("ij,ij->j", y_hl, y_hl)
+        nh = np.sqrt(d_hl)
         ac_hl = (nh > 1e-12) & act_np
-        Z_hl_full = np.where(ac_hl[None, :], Z_hl_full / np.maximum(nh[None, :], 1e-12), 0.0)
-        z_hl_t = torch.as_tensor(Z_hl_full, dtype=torch.float64, device=device)
+        inv_hl = np.where(ac_hl, 1.0 / np.maximum(nh, 1e-12), 0.0)
+        for i0 in range(0, n, p_rows):
+            i1 = min(n, i0 + p_rows)
+            Z_hl_full[i0:i1] *= inv_hl[None, :]
+        z_hl_t = torch.as_tensor(Z_hl_full, dtype=torch.float64, device=store_dev)
         ac_hl_t = torch.as_tensor(ac_hl, dtype=torch.bool, device=device)
         rv_hl = ("dual_factor", z_hl_t)
         del Z_hl_full
@@ -3036,13 +3684,15 @@ def _unclosed_boxcox_and_knockout(
         ac_hl_t = torch.as_tensor(ac_hl, dtype=torch.bool, device=device)
 
     v_hl, _, _, ev_h, vec_h, isp_h, lmw_h, pw_h = _view_rep(rv_hl, ac_hl_t)
+    bc_base = bc_base + 0.50 * v_hl
+    del v_hl
     rw_hl = _whiten_cross_corr(rv_hl, ac_hl_t, ev_h, vec_h, isp_h, tf, lam=lmw_h, power=pw_h, device=device)
     del rv_hl, ev_h, vec_h
     sc_1 = torch.where(torch.as_tensor(act_np, dtype=torch.bool, device=device), torch.ones(g, dtype=torch.float64, device=device), 0.0)
     wang_bc = _predict_angular(rw_hl, torch.full_like(sc_1, float(max(n - 2, 4))), torch.ones_like(sc_1), tf, sc_1, max(n - 2, 4), valid).abs()
     del rw_hl
 
-    # Pass 5 (single Gram live): exact all-N crowding-weighted view with 1,024 tie-averaged quantile landmarks
+    # Pass 5 (single Gram or dual factor live): exact all-N crowding-weighted view with 1,024 tie-averaged quantile landmarks
     n_lm = min(n, 1024)
     rn_key = np.round(row_norm2, 10)
     ord_l = np.argsort(rn_key, kind="mergesort")
@@ -3065,6 +3715,8 @@ def _unclosed_boxcox_and_knockout(
             y_lm = np.copysign(np.where(lam_small[None, :], lx - lx0_np[None, :], yp), raw_lm) - mu_bc[None, :]
             zn_uniq[u_dst[l0:l1]] = y_lm * inv_sd_bc[None, :]
             del raw_lm, ab, lx, yp, y_lm
+    if use_dual:
+        buf_tile = np.empty((min(n, p_rows), g), dtype=np.float64)
     if not np.all(untied):
         tied_ids = np.flatnonzero(~untied)
         row_to_u = np.full(n, -1, dtype=np.int64)
@@ -3103,17 +3755,25 @@ def _unclosed_boxcox_and_knockout(
     ws_mu *= ws_scale / n_f
     del zn_lm
 
-    if use_dual_in_mem:
+    if use_dual:
+        del buf_tile
         Z_cr_full = np.empty((n, g), dtype=np.float64)
+        d_cr = np.zeros(g, dtype=np.float64)
         for i0 in range(0, n, p_rows):
             i1 = min(n, i0 + p_rows)
-            y_bc = buf_tile[: i1 - i0]
-            _fill_tile(i0, i1, y_bc, "bc")
-            Z_cr_full[i0:i1] = (y_bc * inv_sd_bc[None, :] - ws_mu[None, :]) * np.sqrt(ws_all[i0:i1])[:, None]
-        nc = np.linalg.norm(Z_cr_full, axis=0)
+            zb = Z_cr_full[i0:i1]
+            _fill_tile(i0, i1, zb, "bc")
+            zb *= inv_sd_bc[None, :]
+            zb -= ws_mu[None, :]
+            zb *= np.sqrt(ws_all[i0:i1])[:, None]
+            d_cr += np.einsum("ij,ij->j", zb, zb)
+        nc = np.sqrt(d_cr)
         ac_cr = (nc > 1e-12) & act_np
-        Z_cr_full = np.where(ac_cr[None, :], Z_cr_full / np.maximum(nc[None, :], 1e-12), 0.0)
-        rv_cr = ("dual_factor", torch.as_tensor(Z_cr_full, dtype=torch.float64, device=device))
+        inv_cr = np.where(ac_cr, 1.0 / np.maximum(nc, 1e-12), 0.0)
+        for i0 in range(0, n, p_rows):
+            i1 = min(n, i0 + p_rows)
+            Z_cr_full[i0:i1] *= inv_cr[None, :]
+        rv_cr = ("dual_factor", torch.as_tensor(Z_cr_full, dtype=torch.float64, device=store_dev))
         ac_cr_t = torch.as_tensor(ac_cr, dtype=torch.bool, device=device)
         del Z_cr_full
     else:
@@ -3133,14 +3793,15 @@ def _unclosed_boxcox_and_knockout(
         G_cr_t.mul_(inv_cr_t[:, None]).mul_(inv_cr_t[None, :])
         rv_cr = ("primal_gram", G_cr_t)
         ac_cr_t = torch.as_tensor(ac_cr, dtype=torch.bool, device=device)
-    del buf_tile, ws_all
+        del buf_tile
+    del ws_all
 
     v_cr, pm_cr, pa_cr, _, _, _, _, _ = _view_rep(rv_cr, ac_cr_t)
     del rv_cr
-    dual_wide = 0.5 * (0.5 * pa_bc + 0.5 * pa_cr) + 0.5 * (0.5 * pm_bc + 0.5 * pm_cr)
-    del pa_bc, pa_cr, pm_bc, pm_cr
-    bc_base = (0.5 * (0.5 * v_bc + 0.5 * v_cr) + 0.5 * v_hl).to(out_dt)
-    del v_bc, v_cr, v_hl
+    dual_wide = dual_wide + 0.25 * pa_cr + 0.25 * pm_cr
+    del pa_cr, pm_cr
+    bc_base = (bc_base + 0.25 * v_cr).to(out_dt)
+    del v_cr
     if big_tg:
         return _rms_compact(bc_base, valid), _rms_compact(dual_wide.to(work_dtype(torch)), valid), ko_dep.to(work_dtype(torch)), _rms_compact(wang_bc.to(work_dtype(torch)), valid)
     return _rms_norm_valid(bc_base, valid), _rms_norm_valid(dual_wide, valid), ko_dep, _rms_norm_valid(wang_bc, valid)
@@ -3168,7 +3829,7 @@ def _compute_profile_causal_asymmetry(
         return ones, ones, ones
 
     tf_np = tf.cpu().numpy().astype(np.int64, copy=False)
-    rb = max(1, min(src.chunk_size, max(256, min(4096, (8 * 1024 * 1024) // max(t if src.is_csr else g_all, 1)))))
+    rb = max(1, min(src.chunk_size, max(256, min(4096, (8 * 1024 * 1024) // max(t if src.use_sparse else g_all, 1)))))
     g_scale = float(max(g_all, 1))
     n_f = float(n)
 

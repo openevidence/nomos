@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use nomos in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics"
 type: software
-version: "2.13.0"
-date-released: "2026-12-30"
+version: "2.13.2"
+date-released: "2027-01-01"
 license: MIT
 repository-code: "https://github.com/openevidence/nomos"
 authors:

@@ -88,7 +88,7 @@ def inference(method):
     def call(self, *args, **kwargs):
         dev = self._resolve_device()
         n_thr = getattr(self, "n_threads", None)
-        t_ctx = _numpy.thread_scope(n_thr) if dev is CPU else nullcontext()
+        t_ctx = _numpy.thread_scope(n_thr)
         with t_ctx, session(dev):
             return method(self, *args, **kwargs)
     return call
